@@ -329,7 +329,7 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         "_reconnect_retries", "_session_proven", "_was_parked", "_inflight_tasks", "_reconnecting",
         "_suspect_reason", "_teardown_race", "_permanent_grace_used", "_stdio_child_pids",
         "_ever_connected", "_sse_fallback", "_park_reason", "_last_park_line", "_park_probes",
-        "_list_published", "_published_before")
+        "_auth_park", "_list_published", "_published_before")
 
     def __init__(self, name: str):
         self.name = name
@@ -372,6 +372,14 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._last_park_line: Optional[str] = None  # last park WARNING text; identical re-parks log at DEBUG
         # Unattended self-probes since the server was last healthy or explicitly asked to reconnect.
         self._park_probes: int = 0
+        # Auth park (S4.5.11): ``(HermesTokenStorage, credential_stamp)`` recorded when an OAuth
+        # auth failure parks this server — the storage to re-stamp, and the stamp of the exact
+        # credentials that were REJECTED. None for a transport park, which keeps its normal wake.
+        # Routine discovery may only re-nudge an auth-parked server once this stamp changes on
+        # disk (``tools/mcp_tool_discovery.py`` ``_auth_park_blocks_wake``); until then every
+        # nudge would replay the same rejected refresh token. Never logged: the stamp's last
+        # element is a digest of token bytes.
+        self._auth_park: Optional[tuple] = None
         # In-flight RPC tasks so a deliberate teardown fails them fast; _reconnecting is True
         # during that teardown so _track_inflight_rpc turns the cancel into a retryable error.
         # In-flight RPC bookkeeping (#48069 salvage): user-visible requests registered while running so a

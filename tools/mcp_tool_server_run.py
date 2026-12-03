@@ -437,7 +437,7 @@ class MCPServerRunMixin:
         self._publish_error(exc)
         if await self._park(revival_reason):
             return False
-        budget.initial_retries = self._reconnect_retries = 0
+        budget.initial_retries, self._reconnect_retries = _core._MAX_INITIAL_CONNECT_RETRIES, 0
         budget.backoff = 1.0
         self._error = None
         self._ready.clear()

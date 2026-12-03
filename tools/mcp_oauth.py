@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from hermes_constants import secure_parent_dir
-from utils import atomic_json_write
+from utils import atomic_json_write, file_content_signature
 from tools.mcp_dashboard_oauth import contextvar_set as _contextvar_set, get_dashboard_oauth_flow
 
 if TYPE_CHECKING:  # annotations only; the SDK is imported lazily at runtime
@@ -517,6 +517,49 @@ class HermesTokenStorage:
 
     def _state_paths(self) -> tuple[Path, Path, Path]:
         return self._tokens_path(), self._client_info_path(), self._meta_path()
+
+    def credential_stamp(self) -> "tuple[int, int, int, int, bytes] | None":
+        """Change-detection key for the stored credentials; ``None`` when nothing is stored.
+
+        The cheap question a parked OAuth server must answer before it contacts the
+        authorization server again: *did the credentials I was rejected with change on disk?*
+        A sleeping or unattended machine rewrites nothing, so the stamp is stable and the
+        server stays quiet — strictly stronger than a timed backoff, which keeps replaying the
+        same rejected refresh token (``items/R-MCP-UNITY-QCELLECT.md`` §4.1: a flat ~30/hour
+        plateau for 14 hours with no user present).
+
+        Keyed on :func:`utils.file_content_signature` — ``(mtime_ns, size, ino, ctime_ns,
+        sha256)`` from ONE open (fstat + read on the same handle), so the pair the stamp is
+        compared across cannot come from two different reads. A content digest is required, not
+        an optimisation: a rotation that lands inside one filesystem timestamp tick, or a
+        same-size body with the mtime restored by a sync tool, keeps all four metadata fields
+        (on Windows ``st_ino`` is stable across an in-place rewrite and ``st_ctime_ns`` is the
+        CREATION time — ``utils.file_signature``, ``utils.py:137-148``). Metadata alone would
+        report "unchanged" for a real re-authorization and leave the server parked forever.
+
+        Bias, deliberate: an atomic replacement writing identical bytes still changes
+        ``st_ino``/``st_ctime_ns`` and therefore the stamp, so a re-login that produced the same
+        token costs ONE extra wake. An extra wake is the cheap error; missing a real credential
+        change is the expensive one.
+
+        Only the token file is stamped: it holds the refresh/access token an auth failure
+        replays. ``.client.json`` / ``.meta.json`` change without the credential changing.
+
+        Returns ``None`` for an absent or unreadable token file (never raises), which is itself
+        a credential change relative to a recorded stamp — ``hermes mcp logout`` or an
+        interrupted rotation must not read as "unchanged". The returned digest is a one-way hash
+        of token bytes and must never be logged or persisted.
+
+        Cost: one open + read + hash of a ~1 KB file. The cheaper settled-file form
+        (``file_cache_version(..., always_digest=True)``) belongs to S4.5.3 and is not in this
+        item's write set; this reads every call on purpose rather than pre-empting that ruling.
+        """
+        try:
+            return file_content_signature(self._tokens_path())
+        except OSError:
+            # Absent (never authorized / logged out) or unreadable (permissions, racing
+            # replacement): no stamp. Logged nowhere — the path is routine, not an error.
+            return None
 
     @staticmethod
     def _load_model(path: Path, sdk_name: str, label: str, fixup=None):

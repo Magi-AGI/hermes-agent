@@ -610,3 +610,263 @@ def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch
         _cleanup(mcp_tool, "srv")
         mcp_tool._server_errors_all_application.pop("srv", None)
 
+
+# ── S4.5.1 — a parked OAuth server is not re-nudged by every discovery pass ──
+#
+# Lane B / Track S4.5, item S4.5.1. Depends on S4.5.11.
+#
+# Observed (items/R-MCP-UNITY-QCELLECT.md §4.1): a flat ~30 errors/hour plateau
+# across 2026-10-28 11:00 → 2026-10-29 01:00 — a 14-hour continuous stretch
+# including overnight hours with no user present, all for one server
+# (`qcellect-provenance`), all replaying the same 5-day-expired refresh token.
+#
+# Mechanism (verified at this base commit, tools/mcp_tool_discovery.py:364-365):
+# ``_select_new_servers`` collects every enabled cached server whose
+# ``session`` is None into ``stale_cached`` and then nudges ALL of them
+# unconditionally:
+#
+#     for srv in stale_cached:
+#         _loop._signal_reconnect(srv)
+#
+# A backend re-runs discovery while no server is connected, once per agent
+# build, so each pass re-arms the parked server and re-enters the
+# permanent → park → announce cycle, bypassing the 300 s
+# ``_PARKED_RETRY_INTERVAL`` entirely.
+#
+# Upstream f7b26efc2f gates the wake on an on-disk credential change:
+#
+#     auth_park = getattr(srv, "_auth_park", None)
+#     if auth_park is not None:
+#         wake = auth_park[0].credential_stamp() != auth_park[1]
+#
+# which is strictly stronger than a timed backoff: a sleeping machine rewrites
+# nothing, so a sleeping machine generates no authorization-server contact.
+#
+# This test drives ``_select_new_servers`` directly with stub servers (the
+# ``_Stale`` shape already used by tests/tools/test_mcp_register_wakes_stale.py)
+# so it needs no production change to run and fails cleanly rather than erroring
+# on the missing ``_auth_park`` slot.
+
+
+class _StampStub:
+    """Stands in for HermesTokenStorage: a credential stamp read from a file."""
+
+    def __init__(self, path):
+        self._path = path
+
+    def credential_stamp(self):
+        try:
+            st = self._path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+
+@pytest.mark.no_isolate
+def test_auth_parked_server_not_renudged_until_credentials_change(monkeypatch, tmp_path):
+    """N discovery passes ⇒ zero extra wakes for an auth-parked OAuth server.
+
+    Red at this base commit: ``_select_new_servers`` nudges every session-less
+    cached server, so the parked server is woken once per pass (5 passes ⇒ 5
+    wakes) and each wake replays the same rejected refresh token. A transport
+    park (``_auth_park is None``) must keep its existing wake, and a real
+    re-authorization (token file rewritten) must wake it exactly once.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from tools import mcp_tool
+    from tools import mcp_tool_discovery as disc
+
+    woken: list[str] = []
+
+    class _Event:
+        def __init__(self, name):
+            self._name = name
+
+        def set(self):
+            woken.append(self._name)
+
+    class _Stale:
+        """A cached server task whose transport died: session is None."""
+
+        session = None
+
+        def __init__(self, name):
+            self.name = name
+            self._reconnect_event = _Event(name)
+            self._registered_tool_names: list[str] = []
+
+    token_file = tmp_path / "mcp-tokens" / "qcellect-provenance.json"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text('{"refresh_token": "dead"}')
+    stamp_source = _StampStub(token_file)
+
+    # Parked on an OAuth auth failure: the credentials it failed with are
+    # recorded, exactly as _arm_auth_park would record them.
+    oauth_parked = _Stale("qcellect-provenance")
+    oauth_parked._auth_park = (stamp_source, stamp_source.credential_stamp())
+
+    # Parked on a transport TimeoutError: no auth park, so it keeps its wake.
+    transport_parked = _Stale("flaky-transport")
+
+    monkeypatch.setattr(mcp_tool, "_MCP_AVAILABLE", True)
+    monkeypatch.setitem(mcp_tool._servers, "qcellect-provenance", oauth_parked)
+    monkeypatch.setitem(mcp_tool._servers, "flaky-transport", transport_parked)
+
+    servers = {
+        "qcellect-provenance": {"url": "https://mcp.provenance.example/mcp",
+                                "auth": "oauth"},
+        "flaky-transport": {"url": "http://127.0.0.1:9/mcp"},
+    }
+
+    try:
+        # Lake's scale is a PARAMETER: a backend re-runs discovery once per
+        # agent build, and up to 18 backends do so independently.
+        for _ in range(5):
+            disc._select_new_servers(servers)
+
+        oauth_wakes = [n for n in woken if n == "qcellect-provenance"]
+        assert oauth_wakes == [], (
+            "an OAuth-parked server was re-nudged by routine discovery "
+            f"{len(oauth_wakes)} time(s) with its credentials unchanged on "
+            "disk; every nudge replays the same rejected refresh token, which "
+            "is the observed ~30/hour overnight plateau")
+
+        # The transport park is a different failure layer and keeps its wake:
+        # suppressing it would regress #50170 (test_mcp_register_wakes_stale).
+        assert len([n for n in woken if n == "flaky-transport"]) == 5, (
+            "a transport-parked server must still be woken by discovery")
+
+        # A real re-authorization rewrites the token file on disk.
+        woken.clear()
+        token_file.write_text('{"refresh_token": "fresh"}')
+        disc._select_new_servers(servers)
+        assert "qcellect-provenance" in woken, (
+            "after a re-authorization rewrote the credentials the parked "
+            "server must be woken exactly once")
+    finally:
+        mcp_tool._servers.pop("qcellect-provenance", None)
+        mcp_tool._servers.pop("flaky-transport", None)
+        mcp_tool._server_connecting.discard("qcellect-provenance")
+        mcp_tool._server_connecting.discard("flaky-transport")
+
+
+# ── S4.5.2 — a parked NEVER-CONNECTED server probes once per wake ────────────
+#
+# Lane B / Track S4.5, item S4.5.2 ("A parked never-connected server probes
+# ONCE PER WAKE, not a full ladder").
+#
+# Observed (items/R-MCP-UNITY-QCELLECT.md): 534 transport ``TimeoutError``
+# parks — 83 % of 641 recorded park events. A server that is simply not there
+# (a Unity bridge with no Editor running, a dead endpoint) times out on every
+# attempt, and each wake costs a full connect ladder rather than one probe.
+#
+# Mechanism, verified at this base commit. The RECONNECT path deliberately
+# leaves exactly one probe per wake (tools/mcp_tool_server_run.py:427-433):
+#
+#     async def _park_and_rearm(self, revival_reason, budget) -> bool:
+#         # Park; on revival leave ONE probe per wake so a still-dead server
+#         # re-parks instead of burning 5 rapid retries.
+#         if await self._park(revival_reason):
+#             return False
+#         self._reconnect_retries, budget.backoff = _core._MAX_RECONNECT_RETRIES, 1.0
+#
+# The NEVER-CONNECTED path does the opposite (tools/mcp_tool_server_run.py:435-443):
+#
+#     async def _park_initial_failure(self, exc, revival_reason, budget) -> bool:
+#         ...
+#         budget.initial_retries = self._reconnect_retries = 0      # <-- :440
+#
+# Zeroing ``budget.initial_retries`` re-arms the whole initial-connect ladder,
+# so every wake of a still-absent server burns ``_MAX_INITIAL_CONNECT_RETRIES``
+# (3, tools/mcp_tool.py:235) connect attempts plus their backoff sleeps before
+# re-parking — for the life of the process. ``_ever_connected`` is set once and
+# never cleared (tools/mcp_tool_server_run.py:468-470 gate), so a server that
+# never completed a handshake stays on this path permanently.
+#
+# The complementary half of S4.5.2 (the parked-probe INTERVAL doubling from
+# upstream c28fa1b404) is ALREADY present in the fork as ``_park_probes`` +
+# ``_parked_probe_interval`` (tools/mcp_tool_server_run.py:252-255,
+# ``_PARKED_RETRY_MAX_INTERVAL = 3600`` at tools/mcp_tool.py:243) and is covered
+# by tests/tools/test_mcp_parked_probe_backoff.py. What is missing is the
+# per-wake attempt COUNT for a never-connected server, which this test pins.
+#
+# Fully isolated: no transport is built, no socket opened, no OAuth touched and
+# no real sleeping — ``_backoff_sleep`` and ``_park`` are replaced with
+# recorders, so the test drives only the ladder arithmetic.
+
+
+@pytest.mark.no_isolate
+def test_never_connected_parked_server_probes_once_per_wake(monkeypatch, tmp_path):
+    """One connect attempt per wake after the first park, not a fresh ladder.
+
+    Red at this base commit: ``_park_initial_failure`` zeroes
+    ``budget.initial_retries`` (tools/mcp_tool_server_run.py:440), so wakes 2..N
+    each burn ``_MAX_INITIAL_CONNECT_RETRIES`` attempts instead of one. The
+    FIRST ladder is deliberately preserved (a startup blip must not park a
+    server that would have connected on retry 2) and is asserted as a control.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    import asyncio
+
+    from tools import mcp_tool
+    from tools import mcp_tool_errors as _errors
+    from tools import mcp_tool_server_run as _run
+    from tools.mcp_tool import MCPServerTask
+
+    server = MCPServerTask("unity-inkling")
+    assert server._ever_connected is False, (
+        "precondition: this is the never-connected ladder, not the reconnect one")
+
+    # The observed failure: 83 % of parks are transport timeouts, which classify
+    # transient — so they take the retry ladder rather than parking at once.
+    timeout = TimeoutError("connect timed out")
+    assert _errors._classify_mcp_failure(timeout) == "transient"
+
+    attempts: list[float] = []   # one entry per real connect attempt (backoff sleep)
+    parks: list[str] = []
+
+    async def _record_backoff(budget):
+        attempts.append(budget.backoff)
+
+    async def _revived_park(revival_reason):
+        parks.append(revival_reason)
+        return False             # revived by a wake, not shut down
+
+    monkeypatch.setattr(server, "_backoff_sleep", _record_backoff)
+    monkeypatch.setattr(server, "_park", _revived_park)
+    monkeypatch.setattr(server, "_deregister_tools", lambda: None)
+    monkeypatch.setattr(server, "_publish_error", lambda exc: None)
+    monkeypatch.setattr(server, "_log_park", lambda msg, *a, **kw: None)
+
+    async def _scenario():
+        budget = _run._RetryBudget()
+        per_wake = []
+        for _ in range(4):       # four wakes of a server that is still absent
+            parks_before, attempts_before = len(parks), len(attempts)
+            for _ in range(32):  # bounded: a wake that never parks is itself the bug
+                assert await server._on_initial_connect_error(
+                    timeout, timeout, "transient", budget) is True
+                if len(parks) > parks_before:
+                    break
+            assert len(parks) > parks_before, "the wake never re-parked"
+            per_wake.append(len(attempts) - attempts_before)
+        return per_wake
+
+    per_wake = asyncio.run(_scenario())
+
+    # Control — EXPECTED GREEN today and after the fix: the very first ladder is
+    # the deliberate startup-blip tolerance and must survive.
+    assert per_wake[0] == mcp_tool._MAX_INITIAL_CONNECT_RETRIES, (
+        f"the initial startup ladder must stay intact, got {per_wake[0]}")
+
+    # EXPECTED RED against this base commit: [3, 3, 3, 3] instead of [3, 0, 0, 0].
+    assert per_wake[1:] == [0, 0, 0], (
+        f"each wake of a never-connected parked server made {per_wake[1:]} extra "
+        "connect attempts instead of one probe per wake; "
+        "tools/mcp_tool_server_run.py:440 re-arms the initial ladder by zeroing "
+        "budget.initial_retries, where the reconnect path at :431 deliberately "
+        "leaves one probe. This is the 534 transport-TimeoutError park population")
+    assert len(parks) == 4, f"expected one park per wake, got {len(parks)}"
+

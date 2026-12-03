@@ -1,9 +1,13 @@
 """Central manager for per-server MCP OAuth state (one instance per process): per-server providers, cross-process
-token reload (mtime-based disk watch so tokens refreshed by cron/another CLI are picked up without a restart), 401
-deduplication (N concurrent 401s with the same access_token trigger one recovery) and reconnect signalling
+token reload (content-signature disk watch so tokens refreshed by cron/another CLI are picked up without a restart),
+401 deduplication (N concurrent 401s with the same access_token trigger one recovery) and reconnect signalling
 (``MCPServerTask`` drives the reconnect; the manager decides when). The ONLY place that instantiates the SDK's
-``OAuthClientProvider`` for runtime use; refresh stays lazy in the SDK — one ``stat()`` per tool call is cheaper
-than an await + refresh round-trip."""
+``OAuthClientProvider`` for runtime use; refresh stays lazy in the SDK.
+
+Cost of the disk watch: each authenticated request (so every tool call) opens, reads and SHA-256-hashes the tokens
+file where it used to make one ``stat()``, synchronously on the MCP event loop as the ``stat()`` was. Metadata alone
+cannot reliably see a same-size in-place rewrite whose mtime did not move (``utils.file_signature``). The extra cost
+is unmeasured here; ``utils.file_content_signature`` puts a config-sized read at about 0.1 ms on Windows."""
 
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tools.mcp_oauth_provider import HermesProviderMixin
+from utils import file_content_signature
 
 logger = logging.getLogger(__name__)
 
@@ -29,20 +34,22 @@ except ImportError:  # pragma: no cover — SDK required in CI; module must stil
 
 @dataclass
 class _ProviderEntry:
-    """Per-server OAuth state. ``last_mtime_ns``: last-seen tokens-file mtime (0 = never read)
-    for external-refresh detection; ``lock`` binds to the first asyncio loop awaiting it (the MCP
-    loop); ``pending_401`` dedupes thundering-herd 401s by failed access_token."""
+    """Per-server OAuth state. ``last_token_signature``: ``utils.file_content_signature`` of the
+    tokens file at its last successful read (``None`` = never read) for external-refresh detection,
+    kept out of the generated ``repr`` because its last element is a SHA-256 of the token bytes;
+    ``lock`` binds to the first asyncio loop awaiting it (the MCP loop); ``pending_401`` dedupes
+    thundering-herd 401s by failed access_token."""
 
     server_url: str
     oauth_config: Optional[dict]
     provider: Optional[Any] = None
-    last_mtime_ns: int = 0
+    last_token_signature: Optional[tuple[int, int, int, int, bytes]] = field(default=None, repr=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_401: dict[str, "asyncio.Future[bool]"] = field(default_factory=dict)
 
 
 class HermesMCPOAuthProvider(HermesProviderMixin, *_SDK_BASES):
-    """OAuthClientProvider with pre-flow disk-mtime reload (external refreshes become visible to
+    """OAuthClientProvider with pre-flow disk-change reload (external refreshes become visible to
     a running session), expiry seeding on cold load, pre-flight metadata discovery, dead-client
     registration detection and the bidirectional ``async_auth_flow`` bridge. Token-endpoint
     fixes come from ``HermesProviderMixin``. Only usable when the SDK's OAuth module imported.
@@ -342,23 +349,31 @@ class MCPOAuthManager:
             return self._entries.pop(self._key(server_name, hermes_home), None)
 
     async def invalidate_if_disk_changed(self, server_name: str, *, hermes_home: str | Path | None = None) -> bool:
-        """Force the SDK provider to reload when the tokens file mtime changed (e.g. a cron refresh); True if so."""
+        """Force the SDK provider to reload when the tokens file changed (e.g. a cron refresh); True if so.
+
+        Keyed on the file's content signature, not its mtime alone: a same-size in-place rewrite whose mtime did
+        not move (same filesystem tick, or a sync tool restoring the timestamp) still changes the SHA-256 part. An
+        absent or unreadable file reads as unchanged and keeps the last signature."""
         from tools.mcp_oauth import _get_token_dir, _safe_filename
         entry = self._entries.get(self._key(server_name, hermes_home))
         if entry is None or entry.provider is None:
             return False
         async with entry.lock:
             try:
-                mtime_ns = (_get_token_dir(hermes_home) / f"{_safe_filename(server_name)}.json").stat().st_mtime_ns
+                signature = file_content_signature(_get_token_dir(hermes_home) / f"{_safe_filename(server_name)}.json")
             except OSError:
                 return False
-            if mtime_ns == entry.last_mtime_ns:
+            if signature == entry.last_token_signature:
                 return False
-            old, entry.last_mtime_ns = entry.last_mtime_ns, mtime_ns
+            first_read = entry.last_token_signature is None
+            entry.last_token_signature = signature
             # `_initialized` is private SDK API but stable across the pinned versions (>=1.26.0).
             if hasattr(entry.provider, "_initialized"):
                 entry.provider._initialized = False  # noqa: SLF001
-            logger.info("MCP OAuth '%s': tokens file changed (mtime %d -> %d), forcing reload", server_name, old, mtime_ns)
+            # Never log the signature itself: its last element is a digest of the token bytes.
+            logger.info("MCP OAuth '%s': tokens file %s (mtime_ns=%d, size=%d), forcing reload", server_name,
+                        "read for the first time" if first_read else "changed since the last read",
+                        signature[0], signature[1])
             return True
 
     async def _recover_401(self, server_name: str, entry: _ProviderEntry, key: str, pending: asyncio.Future) -> None:

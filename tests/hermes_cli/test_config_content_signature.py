@@ -142,3 +142,134 @@ def test_unchanged_file_stays_a_cache_hit_without_reparsing(home, monkeypatch):
 
     assert parses == [], "an unchanged file must not be re-parsed"
     assert elapsed < 2.0, f"400 cached reads took {elapsed:.2f}s"
+
+
+# ---------------------------------------------------------------------------
+# S4.5.3 / ruling F-B4 — the two cache-version helpers live in root ``utils``
+#
+# Lane B / Track S4.5. Ruling F-B4: ``file_cache_version`` and ``mtime_is_racy``
+# are appended to the EXISTING ``utils`` module; ``utils`` is NOT converted into
+# a package and the planned ``utils/files.py`` is superseded. Upstream carries
+# them at ``utils/files.py:43`` (``mtime_is_racy``) and ``:78``
+# (``file_cache_version``); both are absent from this fork tree-wide
+# (``git grep -c file_cache_version`` and ``mtime_is_racy`` → 0 hits).
+#
+# Why the fork needs them. The closest existing primitive is
+# ``utils.file_signature`` (utils.py:137), whose own docstring already states
+# the limit this file's A43 tests exercise for config: "Metadata alone is NOT
+# enough for a cache of settings" (utils.py:146-148). Settings caches were given
+# ``content_signature``/``file_content_signature`` (utils.py:153, :161) as the
+# cure, which ALWAYS read and hash the file. The MCP token watch needs the third
+# shape: a key that is cheap once the file has settled but content-exact while a
+# write could still be hiding inside the timestamp tick, plus an
+# ``always_digest`` mode for a signature that is stored now and compared much
+# later (tools/mcp_oauth_manager.py:39 ``last_mtime_ns``, read at :352).
+#
+# Granularity, on this host: NTFS. Its FILETIME last-write stamp has 100 ns
+# representation but is updated lazily — Windows does not flush a kept-open
+# file's last-write time on every write (documented as up to 1 hour), and
+# FAT/exFAT volumes quantise to 2 s. So two distinct contents sharing one mtime
+# is routine here, which is why the window is judged in time rather than assumed
+# away. ``file_signature``'s extra fields do not rescue it on Windows: ``st_ino``
+# is stable across an in-place rewrite and ``st_ctime_ns`` is the CREATION time
+# (utils.py:143-144), so a same-size in-place edit keeps all four fields.
+#
+# Isolated: tmp_path only, no clock patching beyond a pure arithmetic check, no
+# network, no sleeping.
+
+
+def test_utils_exposes_mtime_is_racy_for_the_coarse_timestamp_window():
+    """``utils.mtime_is_racy`` — RED today: the symbol does not exist.
+
+    A stat signature taken within the window cannot rule out a write that
+    landed in the same filesystem timestamp tick, so it must not be trusted as
+    "nothing changed since" (git's racily-clean index rule).
+    """
+    import utils
+
+    assert hasattr(utils, "mtime_is_racy"), (
+        "utils.mtime_is_racy is absent at this commit (upstream utils/files.py:43); "
+        "ruling F-B4 appends it to the EXISTING utils module, not to a utils package")
+    assert hasattr(utils, "RACY_MTIME_WINDOW_NS"), (
+        "the window constant must be named so a caller can reason about it")
+
+    now_ns = time.time_ns()
+    assert utils.mtime_is_racy(now_ns) is True, (
+        "a stat taken right now cannot rule out a same-tick write after it")
+    settled = now_ns - (utils.RACY_MTIME_WINDOW_NS + 1_000_000_000)
+    assert utils.mtime_is_racy(settled) is False, (
+        "a long-settled mtime must not keep paying for a digest forever")
+
+
+def test_utils_file_cache_version_sees_a_same_size_same_mtime_rewrite(tmp_path):
+    """``utils.file_cache_version`` — RED today: the symbol does not exist.
+
+    The guarantee the MCP token watch needs: two different contents that share
+    mtime, size, inode and ctime must produce DIFFERENT versions. ``always_digest``
+    must hold that for a signature stored now and compared much later, which is
+    exactly ``_ProviderEntry.last_mtime_ns``'s role
+    (tools/mcp_oauth_manager.py:39, compared at :352-355).
+    """
+    import utils
+
+    assert hasattr(utils, "file_cache_version"), (
+        "utils.file_cache_version is absent at this commit (upstream "
+        "utils/files.py:78); it is the content-exact cache key "
+        "tools/mcp_oauth_manager.py:352 must adopt per ruling F-B4")
+
+    target = tmp_path / "tokens.json"
+    old = b'{"access_token": "AAAA", "token_type": "Bearer"}\n'
+    new = b'{"access_token": "BBBB", "token_type": "Bearer"}\n'
+    assert len(old) == len(new), "the scenario needs a same-size rewrite"
+    target.write_bytes(old)
+
+    before_sig = file_signature(target.stat())
+    before_version = utils.file_cache_version(target, always_digest=True)
+
+    _rewrite_in_place_keeping_metadata(target, new)
+
+    assert file_signature(target.stat()) == before_sig, (
+        "precondition: stat metadata cannot see this rewrite (utils.py:145-148)")
+    assert utils.file_cache_version(target, always_digest=True) != before_version, (
+        "a same-size, same-mtime rewrite produced an identical cache version; a "
+        "rotated token would be served stale")
+
+    # An unchanged file must keep a STABLE always_digest version, or the caller
+    # turns into a change detector that tears down a healthy MCP session on
+    # every request.
+    stable = utils.file_cache_version(target, always_digest=True)
+    assert utils.file_cache_version(target, always_digest=True) == stable
+
+    # A supplied stat_result must be honoured (the caller already paid for it on
+    # the hot path) and must not force a second stat syscall's worth of drift.
+    st = target.stat()
+    assert utils.file_cache_version(target, st, always_digest=True) == stable
+
+
+def test_utils_file_cache_version_default_mode_settles_to_metadata_only(tmp_path):
+    """RED today (symbol absent). Default mode: digest while racy, cheap once settled.
+
+    The default is for a cache re-validated on every read, where a racily-stored
+    entry costs one re-parse when the file settles. Hashing forever would make
+    the MCP hot path pay a read per request, which items/S4.md flags as the
+    "cheap token-change detection" ask's real cost.
+    """
+    import utils
+
+    assert hasattr(utils, "file_cache_version")
+
+    target = tmp_path / "fresh.json"
+    target.write_bytes(b'{"access_token": "AAAA"}\n')
+
+    fresh = utils.file_cache_version(target)
+    assert len(fresh) == 5, "file_signature's four fields plus a digest slot"
+    assert fresh[:4] == file_signature(target.stat())
+    assert fresh[4] != "", (
+        "a just-written file is inside the racy window and must carry a digest")
+
+    # Backdate the mtime past the window: the file has settled, so the digest
+    # slot empties and the key costs one stat again. No real sleeping.
+    settled_ns = time.time_ns() - (utils.RACY_MTIME_WINDOW_NS + 1_000_000_000)
+    os.utime(target, ns=(settled_ns, settled_ns))
+    assert utils.file_cache_version(target)[4] == "", (
+        "a settled file must not pay for a content read on every call")

@@ -264,3 +264,79 @@ def test_initial_auth_failure_parks_and_revives_after_relogin(
     ]
     assert len(auth_warnings) == 1
     assert "hermes mcp login figma" in auth_warnings[0].getMessage()
+
+
+# ── S4.5.11 — port prerequisites for the auth-park circuit breaker ───────────
+#
+# Lane B / Track S4.5, item S4.5.11. BLOCKS S4.5.1.
+#
+# ``items/S4.md`` left one prerequisite explicitly unverified before the
+# ``f7b26efc2f`` port ("Whether the fork's ``_is_auth_error`` and ``_auth_type``
+# attributes exist with upstream semantics... Must be checked before porting").
+# Upstream's ``_arm_auth_park`` hangs entirely off those two hooks:
+#
+#     if self._auth_type == "oauth" and _errors._is_auth_error(root):
+#         storage = HermesTokenStorage(self.name, hermes_home=get_hermes_home())
+#         self._auth_park = (storage, storage.credential_stamp())
+#
+# so this test pins the hooks AND the two symbols the port must introduce.
+# The classification half is expected GREEN (the hooks are present and match
+# upstream byte-for-byte); the ``credential_stamp`` / ``_auth_park`` half is
+# expected RED until the port lands.
+
+
+@pytest.mark.no_isolate
+def test_auth_park_port_prerequisites_exist(monkeypatch, tmp_path):
+    """The hooks ``_arm_auth_park`` needs, and the two symbols it introduces.
+
+    Red-first for S4.5.11: ``HermesTokenStorage.credential_stamp`` and the
+    ``_auth_park`` slot are absent at this base commit, so the final two
+    assertions fail. Without the ``__slots__`` entry every ``self._auth_park =
+    ...`` assignment raises AttributeError, which would surface as an error
+    rather than a clean failure in S4.5.1 — hence a dedicated prereq test.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from tools import mcp_tool_errors as _errors
+    from tools.mcp_oauth import HermesTokenStorage, OAuthNonInteractiveError
+
+    # --- hook 1: _is_auth_error recognises the exact exception the storm raises.
+    assert _errors._is_auth_error(
+        OAuthNonInteractiveError("browser authorization required")), (
+        "_is_auth_error must classify OAuthNonInteractiveError as auth; "
+        "_arm_auth_park would never arm for the observed qcellect failure")
+    assert not _errors._is_auth_error(TimeoutError()), (
+        "a transport TimeoutError must NOT read as auth — 83% of the observed "
+        "log volume is transport and must not arm an auth park (see S4.5.10)")
+    assert _classify_mcp_failure(
+        OAuthNonInteractiveError("nope")) == "permanent"
+
+    # --- hook 2: _auth_type is a plain lower-cased str slot, set from config.
+    task = MCPServerTask("qcellect-provenance")
+    assert hasattr(task, "_auth_type")
+    assert task._auth_type == ""
+    task._auth_type = "oauth"
+    assert task._auth_type == "oauth", (
+        "_auth_type must be assignable; it is _arm_auth_park's gate")
+
+    # --- new symbol 1: the stat-only credential stamp (no bytes read).
+    storage = HermesTokenStorage("qcellect-provenance")
+    assert hasattr(storage, "credential_stamp"), (
+        "HermesTokenStorage.credential_stamp() is absent at this commit "
+        "(upstream f7b26efc2f, tools/mcp_oauth.py) — the circuit breaker in "
+        "S4.5.1 has no cheap token-change detector without it")
+    token_file = storage._tokens_path()
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text('{"access_token": "a", "token_type": "Bearer"}')
+    first = storage.credential_stamp()
+    assert storage.credential_stamp() == first, "stamp must be stable"
+    token_file.write_text('{"access_token": "b", "token_type": "Bearer"}')
+    assert storage.credential_stamp() != first, (
+        "a re-authorization rewriting the token file must change the stamp")
+
+    # --- new symbol 2: the _auth_park slot. MCPServerTask uses __slots__, so a
+    # missing entry makes the assignment an AttributeError, not a silent no-op.
+    assert "_auth_park" in MCPServerTask.__slots__, (
+        "_auth_park is not in MCPServerTask.__slots__ at this commit; every "
+        "_arm_auth_park assignment would raise AttributeError")
+    assert task._auth_park is None, "_auth_park must default to None"

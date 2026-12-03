@@ -975,3 +975,140 @@ async def test_refresh_400_recovery_rejects_disk_pair_from_another_issuer(tmp_pa
     assert recovered is False
     assert provider.context.current_tokens is None
     assert (await storage.get_tokens()).refresh_token is None, "foreign refresh token must not survive on disk"
+
+
+# ---------------------------------------------------------------------------
+# S4.5.3 — a same-size token rewrite in the same tick must invalidate the cache
+#
+# Lane B / Track S4.5, item S4.5.3. Ruling F-B4 keeps the two helpers in the
+# EXISTING root ``utils`` module (no ``utils`` package, no ``utils/files.py``).
+#
+# Defect, verified at this base commit — tools/mcp_oauth_manager.py:344-362,
+# reached on the hot ``async_auth_flow`` path (:209, call at :211):
+#
+#     mtime_ns = (_get_token_dir(hermes_home) / f"{_safe_filename(name)}.json").stat().st_mtime_ns  # :352
+#     if mtime_ns == entry.last_mtime_ns:                                                           # :355
+#         return False
+#
+# ``st_mtime_ns`` ALONE is the entire change detector (``_ProviderEntry.last_mtime_ns``,
+# tools/mcp_oauth_manager.py:39). Filesystem timestamps tick coarsely, so a token
+# atomically replaced inside one tick — or written with the previous mtime restored —
+# keeps its mtime and the manager reports "unchanged": the live provider keeps serving
+# the OLD access token while the rotated one sits on disk. This host is NTFS, whose
+# FILETIME-backed mtime has ~100 ns resolution but is updated lazily by the cache
+# manager (the documented NTFS last-write granularity is up to 1 hour for a file kept
+# open, and FAT/exFAT volumes quantise to 2 s), so "same tick" is a routine case here,
+# not a contrived one. A same-SIZE rotation (two JWTs of equal length, or an
+# ``os.utime`` timestamp restore by a sync/backup tool) additionally keeps ``st_size``,
+# and on Windows ``st_ino`` is 0-or-stable and ``st_ctime_ns`` is the CREATION time —
+# so even the richer ``utils.file_signature`` (utils.py:137) is unchanged. Only a
+# content digest distinguishes the two files, which is exactly what upstream's
+# ``file_cache_version(..., always_digest=True)`` provides.
+#
+# Isolated: one temp HERMES_HOME, no network, no sockets, no OAuth flow, no browser,
+# no real sleeping. Token bodies are obvious fakes and are never logged.
+
+
+def _rewrite_tokens_in_place_keeping_mtime(path, data: bytes) -> None:
+    """Same-size in-place token rewrite with the original mtime restored.
+
+    The shape of an atomic rotation landing inside one filesystem timestamp tick,
+    forced deterministically rather than raced. Mirrors
+    tests/hermes_cli/test_config_content_signature.py's
+    ``_rewrite_in_place_keeping_metadata`` (the A43 precedent for the same defect
+    class in the config cache).
+    """
+    before = path.stat()
+    assert len(data) == before.st_size, "the scenario needs a same-size rotation"
+    with path.open("r+b") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.read_bytes() == data
+    assert path.stat().st_mtime_ns == before.st_mtime_ns, "precondition: mtime unchanged"
+    assert path.stat().st_size == before.st_size, "precondition: size unchanged"
+
+
+@pytest.mark.asyncio
+async def test_disk_watch_invalidates_on_same_size_same_mtime_token_rotation(
+    tmp_path, monkeypatch
+):
+    """A rotated token with an unchanged (mtime, size) must still invalidate.
+
+    Red at this base commit: ``invalidate_if_disk_changed`` compares only
+    ``st_mtime_ns`` (tools/mcp_oauth_manager.py:352/:355), so this returns False
+    and ``provider._initialized`` stays True — the provider keeps replaying the
+    superseded access token until something else happens to move the mtime.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from utils import file_signature
+    from tools.mcp_oauth_manager import MCPOAuthManager, reset_manager_for_tests
+
+    reset_manager_for_tests()
+
+    token_dir = tmp_path / "mcp-tokens"
+    token_dir.mkdir(parents=True)
+    tokens_file = token_dir / "srv.json"
+    # Equal-length bodies so the rotation is byte-for-byte the same size.
+    old_body = json.dumps({"access_token": "AAAA", "token_type": "Bearer"}).encode()
+    new_body = json.dumps({"access_token": "BBBB", "token_type": "Bearer"}).encode()
+    assert len(old_body) == len(new_body)
+    tokens_file.write_bytes(old_body)
+
+    mgr = MCPOAuthManager()
+    provider = mgr.get_or_build_provider("srv", "https://example.com/mcp", None)
+    assert provider is not None
+
+    assert await mgr.invalidate_if_disk_changed("srv") is True   # first observation
+    assert await mgr.invalidate_if_disk_changed("srv") is False  # settled
+    provider._initialized = True
+    signature_before = file_signature(tokens_file.stat())
+
+    _rewrite_tokens_in_place_keeping_mtime(tokens_file, new_body)
+
+    # The whole point: metadata cannot see this write. On NTFS st_ino is stable
+    # across an in-place rewrite and st_ctime_ns is the creation time, so the
+    # richer four-field key is unchanged too — documented at utils.py:145-148.
+    assert file_signature(tokens_file.stat()) == signature_before, (
+        "precondition: the rotation is invisible to stat metadata")
+
+    changed = await mgr.invalidate_if_disk_changed("srv")
+
+    # EXPECTED RED against this base commit (returns False).
+    assert changed is True, (
+        "a rotated token with identical (mtime, size, ino, ctime) was reported "
+        "unchanged; tools/mcp_oauth_manager.py:352 keys the watch on bare "
+        "st_mtime_ns, so the provider keeps serving the superseded credential. "
+        "The detector must key on content (utils.file_cache_version(..., "
+        "always_digest=True) per ruling F-B4), not on metadata")
+    assert provider._initialized is False, (
+        "the SDK provider must be forced to re-read the rotated token from disk")
+
+
+@pytest.mark.asyncio
+async def test_disk_watch_reports_unchanged_when_the_token_file_is_untouched(
+    tmp_path, monkeypatch
+):
+    """Positive control — EXPECTED GREEN today AND after the fix.
+
+    A content-keyed detector must not become a change detector that fires on
+    every call: a live HTTP MCP session re-validating its credentials on the hot
+    ``async_auth_flow`` path must see "unchanged" and keep its session. This is
+    the first-observation / no-op half upstream guards explicitly.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from tools.mcp_oauth_manager import MCPOAuthManager, reset_manager_for_tests
+
+    reset_manager_for_tests()
+    token_dir = tmp_path / "mcp-tokens"
+    token_dir.mkdir(parents=True)
+    (token_dir / "srv.json").write_bytes(
+        json.dumps({"access_token": "AAAA", "token_type": "Bearer"}).encode())
+
+    mgr = MCPOAuthManager()
+    assert mgr.get_or_build_provider("srv", "https://example.com/mcp", None) is not None
+    assert await mgr.invalidate_if_disk_changed("srv") is True  # first observation
+    for _ in range(5):
+        assert await mgr.invalidate_if_disk_changed("srv") is False, (
+            "an untouched token file must never read as changed")

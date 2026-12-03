@@ -327,10 +327,57 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
     return registered_names
 
 
+def _auth_park_blocks_wake(srv) -> bool:
+    """True when *srv* is auth-parked and its credentials have NOT changed on disk (S4.5.1).
+
+    Routine discovery nudges every enabled cached server with no live session so a parked
+    entry recovers without waiting out ``_PARKED_RETRY_INTERVAL`` (#50170). For a server parked
+    on an OAuth **auth** failure that nudge is pure harm: a backend re-runs discovery once per
+    agent build, each pass re-enters permanent → park → announce, and each cycle replays the
+    SAME rejected refresh token to the authorization server. That is the observed defect — a
+    flat ~30 errors/hour for 14 continuous hours including overnight with no user present, one
+    server, one 5-day-expired refresh token (``items/R-MCP-UNITY-QCELLECT.md`` §4.1).
+
+    The gate is the on-disk credential stamp, not a timer: nothing but a real
+    re-authorization rewrites the token file, and a sleeping machine rewrites nothing, so a
+    sleeping machine generates no authorization-server contact. A timed backoff cannot make
+    that promise.
+
+    Returns False — i.e. the wake proceeds unchanged — for every case that is not a
+    stamp-confirmed no-change:
+
+    * ``_auth_park`` absent/None — a transport park (83 % of observed parks) keeps its wake.
+    * the stamp CHANGED — a re-authorization landed: wake it exactly once; the arming side
+      clears the record on revival, so a still-bad credential re-arms with the new stamp
+      rather than looping.
+    * re-stamping raises — fail OPEN. A server must never become unrevivable because a stamp
+      could not be read.
+
+    Deliberate bias: ``credential_stamp`` keys on inode/ctime as well as content, so an atomic
+    rewrite of identical bytes reads as a change and costs ONE extra wake. An extra wake is the
+    cheap error; a missed re-authorization leaving the server parked forever is not.
+    """
+    auth_park = getattr(srv, "_auth_park", None)
+    if auth_park is None:
+        return False
+    try:
+        storage, parked_stamp = auth_park
+        # One fresh observation compared against the stamp recorded at park time. Neither value
+        # is logged: the stamp's last element is a digest of token bytes.
+        return storage.credential_stamp() == parked_stamp
+    except Exception as exc:
+        logger.debug("MCP: could not re-check the auth park for '%s' (%s: %s); waking it",
+                     getattr(srv, "name", "?"), type(exc).__name__, exc)
+        return False
+
+
 def _select_new_servers(servers: Dict[str, dict]) -> Dict[str, dict]:
     """Pick connect candidates (enabled, not connected/connecting/lazy, not in backoff) and
     refresh per-server bookkeeping. Known servers without a live session are parked or
-    mid-reconnect with tools deregistered, so nothing else can nudge them: signal a reconnect."""
+    mid-reconnect with tools deregistered, so nothing else can nudge them: signal a reconnect.
+    An OAuth server parked on an auth failure is skipped while its credentials are unchanged
+    on disk (:func:`_auth_park_blocks_wake`) — the nudge would only replay the rejected
+    token."""
     with _core._lock:
         current_scope = _core._mcp_registry_scope()
         # This scope's own connections OR shared ones it adopted (``register_connected_into_current_scope``
@@ -361,7 +408,13 @@ def _select_new_servers(servers: Dict[str, dict]) -> Dict[str, dict]:
                 _core._parallel_safe_servers.add(own_key)
             else:
                 _core._parallel_safe_servers.discard(own_key)
+    # Outside the lock on purpose: `_auth_park_blocks_wake` stats and reads a token file, and
+    # `_signal_reconnect` hops to the MCP loop — neither belongs inside `_core._lock`.
     for srv in stale_cached:
+        if _auth_park_blocks_wake(srv):
+            logger.debug("MCP server '%s': auth-parked and credentials unchanged on disk — "
+                         "not re-nudged by this discovery pass", getattr(srv, "name", "?"))
+            continue
         _loop._signal_reconnect(srv)
     return new_servers
 
