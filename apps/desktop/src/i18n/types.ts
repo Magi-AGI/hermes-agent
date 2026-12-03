@@ -217,6 +217,16 @@ export interface Translations {
       reopenHaltedTitle: string
       reopenHaltedMessage: (restored: number, total: number, profile: string) => string
       reopenHaltedRetry: string
+      reopenInterruptedTitle: string
+      reopenInterruptedMessage: (count: number) => string
+      reopenUnreadableMessage: string
+      reopenExhaustedMessage: (max: number) => string
+      reopenNothingMessage: string
+      reopenLayoutUnreadableMessage: string
+      reopenPersistFailedMessage: string
+      reopenSkippedMessage: (restored: number, total: number) => string
+      reopenRetryFailedTitle: string
+      reopenRetryFailedMessage: string
     }
     causes: {
       exitedEarly: string
@@ -356,6 +366,20 @@ export interface Translations {
 
   remoteDisplayBanner: {
     message: (reason: string) => string
+  }
+
+  hostCommitPressure: {
+    warningTitle: string
+    restartTitle: string
+    reading: (percent: string, committed: string, limit: string) => string
+    readingUnavailable: (reason: string, lastPercent: string | null) => string
+    restartAdvice: (command: string) => string
+    consumers: (list: string) => string
+    consumer: (name: string, size: string, count: number) => string
+    consumersUnavailable: (reason: string) => string
+    notReadYet: string
+    monitorUnavailableTitle: string
+    monitorUnavailable: (reason: string) => string
   }
 
   billingBlock: {
@@ -3818,6 +3842,10 @@ export interface Translations {
     poolSlotTimeoutBody: string
     poolSlotTimeoutOpenSettings: string
     resumeRetry: string
+    historyReloadBody: string
+    historyReloadAction: string
+    resumeFailedEmptyBody: string
+    resumeFailedSavedHistoryBody: string
     nothingToBranch: string
     branchNeedsChat: string
     sessionBusy: string

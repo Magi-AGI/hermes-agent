@@ -1,13 +1,14 @@
 import { registryBackendScopeKey } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { MutableRefObject } from 'react'
 import { useEffect, useRef } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import { resolveSessionRpcOwner } from '@/app/contrib/wiring-routing'
 import { $terminalTakeover, setTerminalTakeover } from '@/app/right-sidebar/store'
+import { NotificationStack } from '@/components/notifications'
 import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import {
   deleteSession,
@@ -19,11 +20,17 @@ import {
   type SessionResumeResult,
   setSessionArchived
 } from '@/hermes'
+import { I18nProvider } from '@/i18n'
+import { en } from '@/i18n/en'
+import { chatMessageText, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { resetInFlightTurnJournalStateForTests } from '@/lib/inflight-turn-journal'
 import { $clarifyRequests, clearClarifyRequest, setClarifyRequest } from '@/store/clarify'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { requestGatewayForAgent, requestGatewayForProfile, retainGatewayForAgent } from '@/store/gateway'
 import { $pinnedSessionIds } from '@/store/layout'
+import { $notifications, clearNotifications } from '@/store/notifications'
+import { $poolLimitsSettingsRequest, isLocalBackendSlotWaitTimeout } from '@/store/pool-limits'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -45,14 +52,17 @@ import {
   $messages,
   $messagingSessions,
   $newChatWorkspaceTarget,
+  $resumeExhaustedSessionId,
   $resumeFailedSessionId,
   $selectedStoredSessionId,
+  $sessionResumeRequest,
   $sessions,
   $turnStartedAt,
   _resetSessionOwnerHintsForTests,
   getSessionOwnerHint,
   knownSessionOwner,
   ownerLookupSessionRows,
+  requestSessionResume,
   sessionMatchesStoredId,
   setActiveSessionId,
   setActiveSessionStoredIdRotation,
@@ -85,13 +95,16 @@ import {
   sessionTileOwnerRoute
 } from '@/store/session-states'
 import { $sessionSeenCounts, $unreadFinishedMarkers } from '@/store/session-unread'
-import { loadTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { $gatewayRestarting } from '@/store/system-actions'
+import { dropTranscriptTailEverywhere, loadTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { stubResizeObserver } from '@/test/jsdom'
 
 import sessionResumeActiveTurn from '../../../../../../tests/fixtures/session-resume-active-turn.json'
 import { deferred } from '../../../test/deferred'
 import { NEW_CHAT_ROUTE, sessionRoute } from '../../routes'
 import type { ClientSessionState } from '../../types'
 
+import { useRouteResume } from './use-route-resume'
 import { useSessionActions } from './use-session-actions'
 import { useSessionStateCache } from './use-session-state-cache'
 
@@ -1752,6 +1765,531 @@ describe('resumeSession failure recovery', () => {
     expect(sessionStateByRuntimeIdRef.current.has('runtime-stale')).toBe(false)
     expect($activeSessionId.get()).toBe('runtime-1')
     expect($messages.get().length).toBe(1)
+  })
+})
+
+// S8 item 3, owner requirement B3: the visible history reload. When a resume
+// fails while the chat's history is on screen and the database read fails too,
+// the user must be told the history shown may be out of date and be offered a
+// reload from the database: a real button, generic copy, no automatic retry.
+//
+// This mounts the real useSessionActions, the real useRouteResume and the real
+// NotificationStack, so the click goes through the real toast component and the
+// real resume-request channel. It is a focused headless component-click test,
+// not a full-application E2E run: the gateway and the REST transcript read are
+// mocked.
+//
+// R1-R3 are the RED tests. G1-G3 are guards, NOT RED: they pass before the
+// change and must stay green. G4, also NOT RED, is the two existing latch tests
+// above, unchanged: "arms $resumeFailedSessionId when resume RPC and REST
+// fallback both fail" and "does NOT arm the failure latch when the resume RPC
+// fails but the REST fallback paints history".
+const HISTORY_STORED_ID = 'stored-1'
+const PRIVATE_PATH = '/home/someone/.hermes/state.db'
+const RELOAD_LABEL = 'Reload from database'
+
+const ROWS_ON_SCREEN = [
+  { content: 'first question', role: 'user', timestamp: 1 },
+  { content: 'answer kept on screen', role: 'assistant', timestamp: 2 }
+]
+
+// The database copy: one row changed, two appended.
+const ROWS_IN_DATABASE = [
+  { content: 'first question', role: 'user', timestamp: 1 },
+  { content: 'answer as stored in the database', role: 'assistant', timestamp: 2 },
+  { content: 'second question', role: 'user', timestamp: 3 },
+  { content: 'second answer', role: 'assistant', timestamp: 4 }
+]
+
+const textsOf = (rows: { content: string; role: string }[]) => rows.map(row => `${row.role}: ${row.content}`)
+
+const shownTexts = () => $messages.get().map(message => `${message.role}: ${chatMessageText(message)}`)
+
+function HistoryReloadHarness({
+  requestGateway
+}: {
+  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+}) {
+  const activeSessionId = useStore($activeSessionId)
+  const selectedStoredSessionId = useStore($selectedStoredSessionId)
+  const resumeFailedSessionId = useStore($resumeFailedSessionId)
+  const resumeExhaustedSessionId = useStore($resumeExhaustedSessionId)
+  const sessionResumeRequest = useStore($sessionResumeRequest)
+  const activeSessionIdRef = useRef<null | string>(null)
+  const busyRef = useRef(false)
+  const creatingSessionRef = useRef(false)
+  const runtimeIdByStoredSessionIdRef = useRef(new Map<string, string>())
+  const selectedStoredSessionIdRef = useRef<null | string>(HISTORY_STORED_ID)
+  const sessionStateByRuntimeIdRef = useRef(new Map<string, ClientSessionState>())
+
+  const stable = useRef({
+    navigate: vi.fn(),
+    resetViewSync: vi.fn(),
+    startFreshSessionDraft: vi.fn(),
+    syncSessionStateToView: vi.fn()
+  }).current
+
+  const actions = useSessionActions({
+    activeSessionId,
+    activeSessionIdRef,
+    busyRef,
+    creatingSessionRef,
+    ensureSessionState: () => ({}) as ClientSessionState,
+    getRouteToken: () => 'token',
+    getRoutedStoredSessionId: () => null,
+    navigate: stable.navigate as never,
+    requestGateway,
+    resetViewSync: stable.resetViewSync,
+    runtimeIdByStoredSessionIdRef,
+    selectedStoredSessionId,
+    selectedStoredSessionIdRef,
+    sessionStateByRuntimeIdRef,
+    syncSessionStateToView: stable.syncSessionStateToView,
+    updateSessionState: (sessionId, updater, storedSessionId) => {
+      const current =
+        sessionStateByRuntimeIdRef.current.get(sessionId) ?? createClientSessionState(storedSessionId ?? null)
+
+      const next = updater(current)
+      sessionStateByRuntimeIdRef.current.set(sessionId, next)
+
+      return next
+    }
+  })
+
+  useRouteResume({
+    activeSessionId,
+    activeSessionIdRef,
+    creatingSessionRef,
+    currentView: 'chat',
+    freshDraftReady: false,
+    gatewayState: 'open',
+    locationPathname: `/${HISTORY_STORED_ID}`,
+    resumeExhaustedSessionId,
+    resumeFailedSessionId,
+    resumeSession: actions.resumeSession,
+    routedSessionId: HISTORY_STORED_ID,
+    runtimeIdByStoredSessionIdRef,
+    selectedStoredSessionId,
+    selectedStoredSessionIdRef,
+    sessionResumeRequest,
+    startFreshSessionDraft: stable.startFreshSessionDraft
+  })
+
+  return null
+}
+
+describe('resumeSession visible history reload (S8 item 3, B3)', () => {
+  beforeAll(stubResizeObserver)
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    resetInFlightTurnJournalStateForTests()
+    dropTranscriptTailEverywhere(HISTORY_STORED_ID)
+    _resetSessionOwnerHintsForTests()
+    clearNotifications()
+    $sessionResumeRequest.set(null)
+    setSessions([])
+    setSelectedStoredSessionId(HISTORY_STORED_ID)
+    setMessages(toChatMessages(ROWS_ON_SCREEN as never))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    clearNotifications()
+    $gatewayRestarting.set(false)
+    $sessionResumeRequest.set(null)
+    $resumeExhaustedSessionId.set(null)
+    setResumeFailedSessionId(null)
+    setActiveSessionId(null)
+    setSelectedStoredSessionId(null)
+    setMessages([])
+    vi.restoreAllMocks()
+  })
+
+  // session.resume refuses with a history 5000 whose text names a private path,
+  // and the REST transcript read fails too, until backend.up is flipped.
+  function staleHistoryBackend() {
+    const backend = { up: false }
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        if (backend.up) {
+          return { session_id: 'runtime-1', resumed: params?.session_id, messages: [], info: {} } as never
+        }
+
+        throw new Error(`session history could not be read: unable to open ${PRIVATE_PATH}`)
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('503: session store unavailable'))
+
+    const resumeCalls = () => requestGateway.mock.calls.filter(([method]) => method === 'session.resume').length
+
+    return { backend, requestGateway, resumeCalls }
+  }
+
+  function renderWithToasts(requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>) {
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <HistoryReloadHarness requestGateway={requestGateway} />
+        <NotificationStack />
+      </I18nProvider>
+    )
+  }
+
+  const errorNotifications = () => $notifications.get().filter(notification => notification.kind === 'error')
+
+  // The route-driven resume at mount is the failing attempt.
+  const failureShown = () => waitFor(() => expect(errorNotifications()).toHaveLength(1))
+
+  const buttonNames = () =>
+    screen.queryAllByRole('button').map(button => button.getAttribute('aria-label') ?? button.textContent ?? '')
+
+  it('R1: offers "Reload from database" when a history 5000 leaves stale history on screen, and shows no backend text', async () => {
+    const { requestGateway } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    expect.soft(buttonNames()).toContain(RELOAD_LABEL)
+    // The error toast is the only text this path renders.
+    expect.soft(screen.getByRole('alert').textContent).not.toContain(PRIVATE_PATH)
+  })
+
+  it('R2: a click on "Reload from database" reloads once, and the database copy replaces the screen', async () => {
+    const { backend, requestGateway, resumeCalls } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+    expect(resumeCalls()).toBe(1)
+
+    backend.up = true
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: ROWS_IN_DATABASE,
+      session_id: HISTORY_STORED_ID
+    } as never)
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD_LABEL }))
+
+    await waitFor(() => expect(shownTexts()).toEqual(textsOf(ROWS_IN_DATABASE)))
+    expect(resumeCalls()).toBe(2)
+    expect(screen.queryByRole('button', { name: RELOAD_LABEL })).toBeNull()
+    expect(errorNotifications()).toEqual([])
+  })
+
+  it('R3: says the backend is restarting, with the statusbar label, when the failure strikes during a restart', async () => {
+    $gatewayRestarting.set(true)
+    const { requestGateway } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    expect(screen.getByRole('alert').querySelector('[title]')?.getAttribute('title')).toBe(
+      'Resume failed (restarting…)'
+    )
+  })
+
+  it('G1 (NOT RED): keeps the history on screen after the failure, with nothing blanked or replaced', async () => {
+    const { requestGateway } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    expect(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+  })
+
+  it('G2 (NOT RED): adds no automatic retry: 60 s of fake time after the failure, session.resume is not called again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const { requestGateway, resumeCalls } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+    expect(resumeCalls()).toBe(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+
+    expect(resumeCalls()).toBe(1)
+    expect(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+  })
+
+  it('G3 (NOT RED): a second failed attempt through the same request channel leaves exactly one failure notification and the screen unchanged', async () => {
+    const { requestGateway, resumeCalls } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    act(() => {
+      requestSessionResume(HISTORY_STORED_ID)
+    })
+
+    await waitFor(() => expect(resumeCalls()).toBe(2))
+    await failureShown()
+    expect($notifications.get()).toHaveLength(1)
+    expect(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+  })
+
+  // Batch D (S8 B4). The two remaining raw-text "Resume failed" branches, the
+  // empty window and a successful fallback paint, must show fixed copy and a
+  // Retry in the shape of the stale-history notice, never the backend's text.
+  const RETRY_LABEL = 'Retry'
+
+  it('BD-E1 empty window: the resume failure shows fixed copy and Retry, never the backend text, and Retry resumes again', async () => {
+    setMessages([])
+    const { requestGateway, resumeCalls } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    // The empty window still arms the latch for the bounded auto-retry.
+    expect($resumeFailedSessionId.get()).toBe(HISTORY_STORED_ID)
+    expect.soft(buttonNames()).toContain(RETRY_LABEL)
+    expect.soft(screen.getByRole('alert').textContent).not.toContain(PRIVATE_PATH)
+    expect.soft(screen.getByRole('alert').textContent).toContain('the connection to this session failed')
+
+    fireEvent.click(screen.getByRole('button', { name: RETRY_LABEL }))
+
+    await waitFor(() => expect(resumeCalls()).toBe(2))
+  })
+
+  it('BD-F1 fallback painted: the database copy is shown, and the failure shows fixed copy and Retry, never the backend text', async () => {
+    const { requestGateway, resumeCalls } = staleHistoryBackend()
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: ROWS_IN_DATABASE,
+      session_id: HISTORY_STORED_ID
+    } as never)
+
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    expect(shownTexts()).toEqual(textsOf(ROWS_IN_DATABASE))
+    expect($resumeFailedSessionId.get()).toBeNull()
+    expect.soft(buttonNames()).toContain(RETRY_LABEL)
+    expect.soft(screen.getByRole('alert').textContent).not.toContain(PRIVATE_PATH)
+    expect.soft(screen.getByRole('alert').textContent).toContain("This chat's saved history is shown")
+
+    fireEvent.click(screen.getByRole('button', { name: RETRY_LABEL }))
+
+    await waitFor(() => expect(resumeCalls()).toBe(2))
+  })
+
+  // G3, asserted directly: the user clicks the real button while the backend
+  // is still down. The resume clears notifications at entry, so this proves
+  // the user-visible same-toast outcome, not notify's replace-by-id branch.
+  async function failedReloadFromButton() {
+    const { requestGateway, resumeCalls } = staleHistoryBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    const [first] = $notifications.get()
+
+    expect(first?.id).toBe(`history-reload:${HISTORY_STORED_ID}`)
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD_LABEL }))
+
+    await waitFor(() => expect(resumeCalls()).toBe(2))
+    await waitFor(() => {
+      expect($notifications.get()).toHaveLength(1)
+      expect($notifications.get()[0]).not.toBe(first)
+    })
+
+    return { first, resumeCalls }
+  }
+
+  it('BD-G3 direct: a failed reload from the button re-shows exactly one reload notice, same id, a new notice, and the screen unchanged', async () => {
+    const { first } = await failedReloadFromButton()
+    const [again] = $notifications.get()
+
+    expect(again?.id).toBe(first?.id)
+    expect(again?.kind).toBe('error')
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+    expect(screen.getByRole('button', { name: RELOAD_LABEL })).toBeTruthy()
+    expect(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+  })
+
+  // The re-shown notice is a live card again: CardStack releases its departure
+  // latch when the same key comes back mid-exit, so the user can reload again.
+  it('BD-G3-CLICKABLE: the re-shown reload notice can be clicked again, and the click reloads', async () => {
+    const { resumeCalls } = await failedReloadFromButton()
+
+    await waitFor(
+      () => expect((screen.getByRole('button', { name: RELOAD_LABEL }) as HTMLButtonElement).disabled).toBe(false),
+      { timeout: 2_000 }
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD_LABEL }))
+
+    await waitFor(() => expect(resumeCalls()).toBe(3))
+  })
+
+  // Gap B (RECON 2): the REST read fails but session.resume succeeds, with the
+  // chat's history on screen. Its pre-fix behaviour was pinned by a temporary
+  // characterization test, logged and then removed (Batch D record).
+  function gapBBackend() {
+    setSessions([storedSession({ message_count: ROWS_ON_SCREEN.length })])
+    const stale = staleHistoryBackend()
+
+    stale.backend.up = true
+
+    return stale
+  }
+
+  it('BD-GB1 Gap B: shows the reload notice at once, keeps the screen, arms no latch, and the reload recovers', async () => {
+    const { requestGateway } = gapBBackend()
+    renderWithToasts(requestGateway)
+    await failureShown()
+
+    expect.soft(buttonNames()).toContain(RELOAD_LABEL)
+    expect.soft(screen.getByRole('alert').textContent).not.toContain('503')
+    expect.soft($resumeFailedSessionId.get()).toBeNull()
+    expect.soft(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: ROWS_IN_DATABASE,
+      session_id: HISTORY_STORED_ID
+    } as never)
+
+    fireEvent.click(screen.getByRole('button', { name: RELOAD_LABEL }))
+
+    await waitFor(() => expect(shownTexts()).toEqual(textsOf(ROWS_IN_DATABASE)))
+    await waitFor(() => expect($activeSessionId.get()).toBe('runtime-1'))
+    expect(errorNotifications()).toEqual([])
+  })
+
+  it('BD-GB2 Gap B: no auto-retry and no exhausted overlay: 60 s of fake time after the failure, session.resume is not called again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const { requestGateway, resumeCalls } = gapBBackend()
+    renderWithToasts(requestGateway)
+    await waitFor(() => expect(resumeCalls()).toBe(1))
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+
+    expect.soft(resumeCalls()).toBe(1)
+    expect.soft($resumeExhaustedSessionId.get()).toBeNull()
+    expect.soft(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+  })
+
+  it('BD-GB3 (NOT RED) Gap B guard: with an EMPTY window the same failure still arms the latch, with no notice, as before', async () => {
+    setMessages([])
+    const { requestGateway } = gapBBackend()
+    renderWithToasts(requestGateway)
+    await waitFor(() => expect($resumeFailedSessionId.get()).toBe(HISTORY_STORED_ID))
+
+    expect(errorNotifications()).toEqual([])
+    expect($activeSessionId.get()).toBeNull()
+  })
+
+  // S8 items 3 and 4: a local backend that timed out waiting for a free slot
+  // must keep its "Open Advanced Settings" button inside the reload notice,
+  // with generic copy only. P1 is the RED test. P2 and P3 are guards, NOT RED:
+  // they pass before the fix. P2 guards against restoring notifyError, whose
+  // detail would carry the raw backend message; P3 holds the documented
+  // " (background)" exclusion.
+  describe('pool-slot wait timeout', () => {
+    const POOL_SLOT_PROFILE = 'research-alpha'
+    const SETTINGS_LABEL = en.desktop.poolSlotTimeoutOpenSettings
+
+    // The coordinator phrase as Electron IPC delivers it, plus a trailing log
+    // path standing in for raw backend detail.
+    const poolSlotTimeout = new Error(
+      `Error invoking remote method 'hermes:connection': Error: Local backend start for "${POOL_SLOT_PROFILE}" timed out while waiting for a free slot. See /home/someone/.hermes/logs/pool.log`
+    )
+
+    const backgroundPoolSlotTimeout = new Error(
+      `Local backend start for "${POOL_SLOT_PROFILE}" timed out while waiting for a free slot. (background)`
+    )
+
+    beforeEach(() => {
+      $poolLimitsSettingsRequest.set(0)
+    })
+
+    afterEach(() => {
+      $poolLimitsSettingsRequest.set(0)
+    })
+
+    function backendFailingWith(error: Error) {
+      const requestGateway = vi.fn(async (method: string) => {
+        if (method === 'session.resume') {
+          throw error
+        }
+
+        return {} as never
+      })
+
+      vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('503: session store unavailable'))
+
+      return requestGateway
+    }
+
+    it('P1 pool-slot: keeps "Open Advanced Settings" beside the reload, and a click opens the pool-limits settings', async () => {
+      expect(isLocalBackendSlotWaitTimeout(poolSlotTimeout)).toBe(true)
+      renderWithToasts(backendFailingWith(poolSlotTimeout))
+      await failureShown()
+
+      expect.soft(buttonNames()).toEqual(expect.arrayContaining([SETTINGS_LABEL, RELOAD_LABEL]))
+      expect.soft(screen.getByRole('alert').textContent).toContain(en.desktop.poolSlotTimeoutBody)
+
+      fireEvent.click(screen.getByRole('button', { name: SETTINGS_LABEL }))
+
+      expect($poolLimitsSettingsRequest.get()).toBe(1)
+    })
+
+    it('P2 pool-slot (NOT RED): shows no raw backend text, no profile name, coordinator phrase or path, and keeps the screen', async () => {
+      renderWithToasts(backendFailingWith(poolSlotTimeout))
+      await failureShown()
+
+      const shown = screen.getByRole('alert').textContent ?? ''
+
+      expect(shown).not.toContain(POOL_SLOT_PROFILE)
+      expect(shown).not.toContain('timed out while waiting for a free slot')
+      expect(shown).not.toMatch(/[A-Za-z]:\\|\/home\/|\/Users\/|\.hermes\//)
+      expect(shownTexts()).toEqual(textsOf(ROWS_ON_SCREEN))
+    })
+
+    it('P3 pool-slot (NOT RED): the " (background)" variant is not a pool-slot case and keeps the ordinary reload notice', async () => {
+      expect(isLocalBackendSlotWaitTimeout(backgroundPoolSlotTimeout)).toBe(false)
+      renderWithToasts(backendFailingWith(backgroundPoolSlotTimeout))
+      await failureShown()
+
+      expect(buttonNames()).toContain(RELOAD_LABEL)
+      expect(buttonNames()).not.toContain(SETTINGS_LABEL)
+    })
+
+    // Batch D: the pool-slot variants of the two raw-text branches keep their
+    // settings button, gain Retry, and drop the raw text that notifyError put
+    // in the toast's detail.
+    it('BD-PE pool-slot, empty window: keeps "Open Advanced Settings", adds Retry, and shows no raw backend text', async () => {
+      setMessages([])
+      renderWithToasts(backendFailingWith(poolSlotTimeout))
+      await failureShown()
+
+      const shown = screen.getByRole('alert').textContent ?? ''
+
+      expect.soft(buttonNames()).toEqual(expect.arrayContaining([SETTINGS_LABEL, 'Retry']))
+      expect.soft(shown).toContain(en.desktop.poolSlotTimeoutBody)
+      expect.soft(shown).not.toContain(POOL_SLOT_PROFILE)
+      expect.soft(shown).not.toMatch(/[A-Za-z]:\\|\/home\/|\/Users\/|\.hermes\//)
+    })
+
+    it('BD-PF pool-slot, fallback painted: keeps "Open Advanced Settings", adds Retry, and shows no raw backend text', async () => {
+      const requestGateway = backendFailingWith(poolSlotTimeout)
+
+      vi.mocked(getLatestSessionMessages).mockResolvedValue({
+        messages: ROWS_IN_DATABASE,
+        session_id: HISTORY_STORED_ID
+      } as never)
+
+      renderWithToasts(requestGateway)
+      await failureShown()
+
+      const shown = screen.getByRole('alert').textContent ?? ''
+
+      expect(shownTexts()).toEqual(textsOf(ROWS_IN_DATABASE))
+      expect.soft(buttonNames()).toEqual(expect.arrayContaining([SETTINGS_LABEL, 'Retry']))
+      expect.soft(shown).toContain(en.desktop.poolSlotTimeoutBody)
+      expect.soft(shown).not.toContain(POOL_SLOT_PROFILE)
+      expect.soft(shown).not.toMatch(/[A-Za-z]:\\|\/home\/|\/Users\/|\.hermes\//)
+    })
   })
 })
 

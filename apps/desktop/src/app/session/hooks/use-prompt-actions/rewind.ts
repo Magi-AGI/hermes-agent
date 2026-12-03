@@ -29,6 +29,7 @@ import {
   visibleUserIndexAtOrdinal,
   visibleUserMessageIndices,
   visibleUserOrdinal,
+  withRestartingLabel,
   withSessionBusyRetry,
   withSessionNotFoundResume
 } from './utils'
@@ -197,6 +198,21 @@ interface DurableHistoryMessage {
 }
 
 /**
+ * `session.history` could not be read — the gateway answers 5000 when the
+ * database is unavailable. Not the same as "no matching row": an edit that
+ * cannot read the durable history must fail visibly, never degrade to a plain
+ * resubmit (B3). The message is fixed: the backend's own detail can name
+ * private paths, so it stays out of the UI. The callers' existing catch rolls
+ * the edit back and shows it; the user retries by editing again.
+ */
+export class DurableHistoryUnreadableError extends Error {
+  constructor() {
+    super(withRestartingLabel('session history could not be read'))
+    this.name = 'DurableHistoryUnreadableError'
+  }
+}
+
+/**
  * Resolve the durable row id of a user turn by CONTENT against the gateway's
  * stamped transcript (`session.history` ships `row_id` per persisted row).
  *
@@ -207,7 +223,8 @@ interface DurableHistoryMessage {
  * ambiguity prefers the LAST match only when `expectedOrdinal` says the target
  * is the latest persisted turn (the edit-after-interrupt shape — the just-sent
  * message is by definition the newest). Anything else returns undefined and the
- * caller degrades to a plain resubmit, never a guessed cut.
+ * caller degrades to a plain resubmit, never a guessed cut. A history that
+ * cannot be read is not "anything else": it throws DurableHistoryUnreadableError.
  */
 export async function resolveDurableRowId(
   requestGateway: RequestGateway,
@@ -228,7 +245,10 @@ export async function resolveDurableRowId(
 
     messages = Array.isArray(result?.messages) ? (result.messages as DurableHistoryMessage[]) : []
   } catch {
-    return undefined
+    // A read failure (the gateway's 5000 when the database is unavailable) is
+    // not "no match": treating it as one silently turns the edit into a plain
+    // resubmit, leaving the transcript and the database disagreeing (B3).
+    throw new DurableHistoryUnreadableError()
   }
 
   const durableUsers = messages.filter(
@@ -284,8 +304,10 @@ export async function runRewindSubmit(
   // fails it closed (4004) for any persisted session, so sending it can only
   // produce an error. Resolve the row id by content first (the durable row
   // usually exists — the bubble just never learned its id, e.g. edit after an
-  // interrupted turn). When resolution fails too, degrade to a PLAIN resubmit:
-  // append the corrected text without dropping anything, never guess a cut.
+  // interrupted turn). When the history has no unique match, degrade to a PLAIN
+  // resubmit: append the corrected text without dropping anything, never guess
+  // a cut. When the history cannot be read at all, nothing is sent: the read
+  // error propagates and the caller rolls the edit back and shows it (B3).
   let resolvedRowId = truncateRowId
   let resolvedOrdinal = truncateOrdinal
   let resolvedMessageId = truncateMessageId

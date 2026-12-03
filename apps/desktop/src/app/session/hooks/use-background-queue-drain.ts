@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
+import { queueSessionAwaitsDelegation, queueSessionHeld } from '@/store/background-delegation'
 import { resetBrowseState } from '@/store/composer-input-history'
 import {
   $parkedQueueSessions,
@@ -15,6 +16,7 @@ import {
 import { notify } from '@/store/notifications'
 import { $sessions, $sessionsLoading, idsShareLineage } from '@/store/session'
 import { $workingSessionIds } from '@/store/session-states'
+import { $subagentsBySession } from '@/store/subagents'
 
 import type { SubmitTextOptions } from './use-prompt-actions/utils'
 
@@ -48,6 +50,10 @@ export function useBackgroundQueueDrain({
   const parkedQueueSessions = useStore($parkedQueueSessions)
   const sessionsLoading = useStore($sessionsLoading)
   const workingSessionIds = useStore($workingSessionIds)
+  const subagentsBySession = useStore($subagentsBySession)
+  // Subscribed: the gates below read its lineage metadata, which can publish
+  // after the working-set or subagent change that first ran them.
+  const sessions = useStore($sessions)
   const submitTextRef = useRef(submitText)
   const drainingSessionIdsRef = useRef(new Set<string>())
   const drainFailuresRef = useRef(new Map<string, number>())
@@ -92,6 +98,15 @@ export function useBackgroundQueueDrain({
       drainingSessionIdsRef.current.add(sessionKey)
 
       const onFail = () => {
+        // Refused while the session is held again (a turn started meanwhile,
+        // typically an async delegation's completion): a lost race, not a
+        // failure. Keep the budget; the retry re-checks the gate before sending.
+        if (queueSessionHeld(sessionKey)) {
+          scheduleRetry()
+
+          return
+        }
+
         const failures = (drainFailuresRef.current.get(entry.id) ?? 0) + 1
         drainFailuresRef.current.set(entry.id, failures)
 
@@ -162,7 +177,6 @@ export function useBackgroundQueueDrain({
     // Queue keys prefer the lineage root (resolveComposerSessionKey) while
     // $workingSessionIds / selection may hold the compression tip. Strict
     // equality then mis-classifies a busy or selected chat as idle/offscreen.
-    const sessions = $sessions.get()
     const working = [...workingSessionIds]
 
     for (const [sessionKey, entries] of Object.entries(queuedPromptsBySession)) {
@@ -175,6 +189,7 @@ export function useBackgroundQueueDrain({
         isSelected ||
         drainingSessionIdsRef.current.has(sessionKey) ||
         !shouldAutoDrain({
+          awaitingDelegation: queueSessionAwaitsDelegation(sessionKey, subagentsBySession),
           isBusy,
           parked: Boolean(parkedQueueSessions[sessionKey]),
           queueLength: entries.length
@@ -198,7 +213,9 @@ export function useBackgroundQueueDrain({
     queuedPromptsBySession,
     retryTick,
     selectedStoredSessionId,
+    sessions,
     sessionsLoading,
+    subagentsBySession,
     workingSessionIds
   ])
 }

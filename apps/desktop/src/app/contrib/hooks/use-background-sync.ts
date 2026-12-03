@@ -4,11 +4,14 @@ import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import { graftRefreshedTailOntoBackfill } from '@/app/chat/transcript-backfill'
 import { preserveLocalPendingTurnMessages } from '@/app/session/hooks/use-session-actions/utils'
 import { getLatestSessionMessages, type ProfileScope } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { preserveLocalAssistantErrors, sealOpenToolParts, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { sessionMessagesSignature } from '@/lib/session-signatures'
 import { $sidebarShowArchived } from '@/store/layout'
 import { $changeEventsAvailable, $cronChangeTick, $sessionsChangeTick } from '@/store/live-sync'
+import { $notifications, dismissNotification, notify, readableError } from '@/store/notifications'
+import { isLocalBackendSlotWaitTimeout, requestPoolLimitsSettings } from '@/store/pool-limits'
 import { $onBattery, batteryPollInterval } from '@/store/power'
 import { refreshActiveProfile } from '@/store/profile'
 import { refreshProjectTree } from '@/store/projects'
@@ -19,6 +22,7 @@ import {
   $selectedStoredSessionId,
   getSessionOwnerHint,
   ownerLookupSessionRows,
+  requestSessionResume,
   sessionMatchesStoredId,
   setCurrentCwd
 } from '@/store/session'
@@ -233,6 +237,35 @@ export async function reconcileTileTranscripts({
   }
 }
 
+// S6 B3: a database read failure surfaces as an error and never silently
+// serves the in-memory copy. This is the chat resume's stale-history notice
+// (use-session-actions): fixed copy only, never the backend's text, the
+// existing "Reload from database" request, and the per-chat id, so a repeat
+// failure replaces the notice instead of stacking. No title, because no resume
+// was attempted.
+const staleHistoryNoticeId = (storedSessionId: string) => `history-reload:${storedSessionId}`
+
+function notifyActiveTranscriptReadFailed(storedSessionId: string, error: unknown): void {
+  const reload = {
+    label: translateNow('desktop.historyReloadAction'),
+    onClick: () => requestSessionResume(storedSessionId)
+  }
+
+  // The read is not passive, so it can start the owner backend: a pool-slot
+  // wait timeout keeps its own copy and settings button, with reload beside it.
+  const poolSlotTimeout = isLocalBackendSlotWaitTimeout(error)
+
+  notify({
+    id: staleHistoryNoticeId(storedSessionId),
+    kind: 'error',
+    message: translateNow(poolSlotTimeout ? 'desktop.poolSlotTimeoutBody' : 'desktop.historyReloadBody'),
+    action: poolSlotTimeout
+      ? { label: translateNow('desktop.poolSlotTimeoutOpenSettings'), onClick: requestPoolLimitsSettings }
+      : reload,
+    secondaryAction: poolSlotTimeout ? reload : readableError(error, translateNow('desktop.historyReloadBody')).action
+  })
+}
+
 /** Reconcile one persisted transcript snapshot into the currently viewed session. */
 export async function reconcileActiveTranscript({
   activeSessionIdRef,
@@ -259,18 +292,32 @@ export async function reconcileActiveTranscript({
   const requestId = requestSequenceRef.current + 1
   requestSequenceRef.current = requestId
 
+  const stillCurrent = () =>
+    requestId === requestSequenceRef.current &&
+    !busyRef.current &&
+    selectedStoredSessionIdRef.current === storedSessionId &&
+    activeSessionIdRef.current === runtimeSessionId
+
+  let readFailed = false
+
   try {
     const profileScope: ProfileScope = profileScopeForTranscriptSession(stored)
 
-    const latest = await getLatestSessionMessages(storedSessionId, profileScope)
+    const latest = await getLatestSessionMessages(storedSessionId, profileScope).catch((error: unknown) => {
+      readFailed = true
 
-    if (
-      requestId !== requestSequenceRef.current ||
-      busyRef.current ||
-      selectedStoredSessionIdRef.current !== storedSessionId ||
-      activeSessionIdRef.current !== runtimeSessionId
-    ) {
+      throw error
+    })
+
+    if (!stillCurrent()) {
       return
+    }
+
+    // This read of the chat on screen succeeded, so a stale-history notice from
+    // an earlier failed read is dismissed. It is dismissed before the screen is
+    // updated below, and a failure while updating it is not reported.
+    if ($notifications.get().some(notice => notice.id === staleHistoryNoticeId(storedSessionId))) {
+      dismissNotification(staleHistoryNoticeId(storedSessionId))
     }
 
     const signatureKey = stored.ownerRoute
@@ -306,8 +353,13 @@ export async function reconcileActiveTranscript({
       }),
       storedSessionId
     )
-  } catch {
-    // Non-fatal: the next change event or manual resume can hydrate the view.
+  } catch (error) {
+    // Non-fatal for the view: the next change event or a manual resume can
+    // hydrate it. A failed database read for the chat still on screen must
+    // say so instead of silently serving the in-memory copy (S6 B3).
+    if (readFailed && stillCurrent()) {
+      notifyActiveTranscriptReadFailed(storedSessionId, error)
+    }
   }
 }
 

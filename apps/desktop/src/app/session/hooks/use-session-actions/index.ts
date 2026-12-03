@@ -39,7 +39,8 @@ import {
 } from '@/store/gateway'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds } from '@/store/layout'
-import { clearNotifications, notify, notifyError } from '@/store/notifications'
+import { clearNotifications, notify, notifyError, readableError } from '@/store/notifications'
+import { isLocalBackendSlotWaitTimeout, requestPoolLimitsSettings } from '@/store/pool-limits'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
@@ -71,6 +72,7 @@ import {
   getCurrentModelSource,
   getSessionOwnerHint,
   type NewChatWorkspaceTarget,
+  requestSessionResume,
   resolveComposerSessionKey,
   sessionPinId,
   setActiveSessionId,
@@ -137,6 +139,7 @@ import { navigateToWorkspacePage, NEW_CHAT_ROUTE, sessionRoute, SETTINGS_ROUTE }
 import type { ClientSessionState, SidebarNavItem } from '../../../types'
 import { sessionContextDrift } from '../session-context-drift'
 import { singleFlightSessionResume } from '../use-prompt-actions/single-flight-resume'
+import { withRestartingLabel } from '../use-prompt-actions/utils'
 
 import { sessionCreateOverrideParams, type SessionCreateOverrides, type SessionSeedMessage } from './create-overrides'
 import { captureDisplayHydration } from './display-hydration'
@@ -1657,6 +1660,51 @@ export function useSessionActions({
         return cachedTailPaint !== null && current === cachedTailPaint ? [] : current
       }
 
+      // Every resume failure on this chat raises ONE notice in the shape of the
+      // stale-history notice (S8 item 3, B3): fixed copy, a recovery button on
+      // the existing resume-request channel (one request per click, never
+      // automatic), and never the backend's own text, which can name private
+      // paths; that text goes to the console only. `view` is what the window
+      // shows: nothing, the database copy, or a stale in-memory copy. The id is
+      // per chat, so a repeat failure replaces the notice instead of stacking a
+      // second one, and the next resume clears it at entry.
+      const notifyResumeFailure = (error: unknown, view: 'empty' | 'saved-history' | 'stale-history') => {
+        const recovery = {
+          label: view === 'stale-history' ? copy.historyReloadAction : copy.resumeRetry,
+          onClick: () => requestSessionResume(storedSessionId)
+        }
+
+        // A local backend that timed out waiting for a free slot keeps its
+        // own copy and "Open Advanced Settings" button, as notifyError shows
+        // it, but not notifyError's detail: that is the raw backend message,
+        // profile name included. The recovery stays beside it for once a slot
+        // frees.
+        const poolSlotTimeout = isLocalBackendSlotWaitTimeout(error)
+
+        const body =
+          view === 'stale-history'
+            ? copy.historyReloadBody
+            : view === 'saved-history'
+              ? copy.resumeFailedSavedHistoryBody
+              : copy.resumeFailedEmptyBody
+
+        console.warn('[resume-failed]', storedSessionId, error instanceof Error ? error.message : String(error))
+
+        notify({
+          id: `history-reload:${storedSessionId}`,
+          kind: 'error',
+          title: withRestartingLabel(copy.resumeFailed),
+          message: poolSlotTimeout ? copy.poolSlotTimeoutBody : body,
+          action: poolSlotTimeout
+            ? { label: copy.poolSlotTimeoutOpenSettings, onClick: requestPoolLimitsSettings }
+            : recovery,
+          // Otherwise a recognised failure, such as a classified storage
+          // error, keeps its existing recovery button. Its message is never
+          // shown.
+          secondaryAction: poolSlotTimeout ? recovery : readableError(error, copy.resumeFailed).action
+        })
+      }
+
       // A history load is not a live turn. Do not mark the incoming session
       // busy — running ≠ loading, and a leftover true locked the composer.
       busyRef.current = false
@@ -1740,13 +1788,17 @@ export function useSessionActions({
         resumePromise.catch(() => undefined)
 
         let prefetchedResult: { messages: SessionMessage[]; session_id?: string } | null = null
+        // Kept for Gap B below: a resume that succeeds without a transcript
+        // must be able to say the database read failed.
+        let prefetchError: unknown = null
 
         try {
           if (prefetchPromise) {
             prefetchedResult = await prefetchPromise
           }
-        } catch {
+        } catch (error) {
           // Non-fatal: gateway resume below can still hydrate the session.
+          prefetchError = error
         }
 
         // A completed read still warms its exact durable scope after navigation.
@@ -1902,6 +1954,22 @@ export function useSessionActions({
         // is safer than surfacing the in-flight turn alone). Recovery only
         // ever appends, so this matches the final transcript's emptiness.
         if (sessionShouldHaveTranscript(stored) && preferredMessages.length === 0) {
+          // Gap B (S8): the resume succeeded but the database read failed, so
+          // no transcript came back while the chat's history is on screen.
+          // Treat it as the stale-history failure: keep the screen, say so at
+          // once, and offer the reload. Arming the latch would auto-retry with
+          // nothing shown and then blank the readable transcript behind the
+          // exhausted overlay, the reason the catch below arms it only for an
+          // empty window. A cached-tail paint counts as empty and still arms.
+          if (prefetchError !== null && viewMessagesForReconcile().length > 0) {
+            setActiveSessionId(null)
+            activeSessionIdRef.current = null
+            resumedRunning = false
+            notifyResumeFailure(prefetchError, 'stale-history')
+
+            return
+          }
+
           // Roll back a provisional cached-tail paint and drop its entry: the
           // authoritative sources say this session has no transcript, so the
           // cache no longer reflects backend truth and must not survive to
@@ -2203,7 +2271,17 @@ export function useSessionActions({
           setResumeFailedSessionId(storedSessionId)
         }
 
-        notifyError(err, copy.resumeFailed)
+        // B3 and Batch D: the window shows nothing (the latch above is armed),
+        // the database copy the fallback just painted, or, when the database
+        // read failed too, the in-memory copy, which may be out of date.
+        notifyResumeFailure(
+          err,
+          viewMessagesForReconcile().length === 0
+            ? 'empty'
+            : fallbackError === null
+              ? 'saved-history'
+              : 'stale-history'
+        )
       } finally {
         displayRead.release()
 

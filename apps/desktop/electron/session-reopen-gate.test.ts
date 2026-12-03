@@ -372,6 +372,52 @@ test('a rejecting health probe fails the window closed, even with no renderer si
   assert.match(result.reason ?? '', /backend never became healthy/)
 })
 
+// S3 criterion 2.6: a timeout says whether the independent probe had confirmed
+// the backend healthy, so the queue can skip that one window. Unknown is not
+// healthy: it stays fail-closed.
+test('a timeout after the health probe confirmed the backend is marked as the window being at fault', async () => {
+  const ipcMain = makeFakeIpcMain()
+  const win = makeFakeWindow()
+
+  const result = await waitForSessionWindowFunctionallyReady(
+    win as any,
+    { profile: 'default' },
+    { readiness: readinessFor(ipcMain), probeBackendHealth: () => Promise.resolve(), timeoutMs: 20 }
+  )
+
+  assert.equal(result.ok, false)
+  assert.equal(result.timedOut, true)
+  assert.equal(result.backendHealthy, true)
+})
+
+test('a timeout with backend health still unknown is not marked healthy', async () => {
+  const ipcMain = makeFakeIpcMain()
+  const win = makeFakeWindow()
+
+  const result = await waitForSessionWindowFunctionallyReady(
+    win as any,
+    { profile: 'default' },
+    { readiness: readinessFor(ipcMain), probeBackendHealth: neverSettles, timeoutMs: 20 }
+  )
+
+  assert.equal(result.timedOut, true)
+  assert.equal(result.backendHealthy, false)
+})
+
+test('a failed health probe is a backend failure, not a timeout', async () => {
+  const ipcMain = makeFakeIpcMain()
+  const win = makeFakeWindow()
+
+  const result = await waitForSessionWindowFunctionallyReady(
+    win as any,
+    { profile: 'default' },
+    { readiness: readinessFor(ipcMain), probeBackendHealth: () => Promise.reject(new Error('down')), timeoutMs: 200 }
+  )
+
+  assert.equal(result.ok, false)
+  assert.notEqual(result.timedOut, true)
+})
+
 test('timeout path fails closed with a reported reason, not a silent resolve', async () => {
   const ipcMain = makeFakeIpcMain()
   const win = makeFakeWindow()
@@ -1187,4 +1233,74 @@ test('a ready REMOTE peer is not failed because the local backend of the same pr
   ipcMain.emit('hermes:window:functional-ready', { sender: { id: 1 } }, { ok: true, profile: 'work', connectionId: 'remote-1' })
 
   assert.deepEqual(await pending, { ok: true })
+})
+
+// ─── S3 review B1 (AGY): the launch probe vouches only for the launch session ─
+
+// An already-open window with no recorded verdict: the launch probe checks the
+// saved opening route (prof-a, session s-a) and confirms it.
+async function launchConfirmedThenPending(pendingSessionId: null | string) {
+  const ipcMain = makeFakeIpcMain()
+  const win = makeFakeWindow()
+  const probes = makeProbes()
+
+  const result = waitForSessionWindowFunctionallyReady(
+    win as any,
+    { profile: 'prof-a', sessionId: 's-a', identity: 'functional', probeTarget: { profile: 'prof-a', connectionId: null } },
+    { readiness: readinessFor(ipcMain), probeBackendHealth: probes.probe as any, timeoutMs: 60 }
+  )
+
+  probes.calls[0].ctl.resolve()
+  await tick()
+  // The window is still establishing a session; its owner route is unresolved.
+  ready(ipcMain, { ok: false, pending: true, attempt: 2, profile: null, connectionId: null, sessionId: pendingSessionId })
+
+  return { result: await result, probes }
+}
+
+test('B1: a pending report for ANOTHER session drops the launch probe, so its timeout is not marked healthy', async () => {
+  const { result } = await launchConfirmedThenPending('s-b')
+
+  assert.equal(result.timedOut, true)
+  assert.equal(result.backendHealthy, false, "the saved route's health says nothing about session B")
+})
+
+test('B1 guard: a pending report for the launch session keeps the launch probe, so the window is still at fault', async () => {
+  const { result } = await launchConfirmedThenPending('s-a')
+
+  assert.equal(result.timedOut, true)
+  assert.equal(result.backendHealthy, true)
+})
+
+test('B1 guard: a pending report naming no session yet (a window still booting) keeps the launch probe', async () => {
+  const { result } = await launchConfirmedThenPending(null)
+
+  assert.equal(result.timedOut, true)
+  assert.equal(result.backendHealthy, true)
+})
+
+// ─── S3 review B8 (AGY): a superseded probe is not health ────────────────────
+
+test('B8 gate: a probe superseded by a newer identity times out as backend health unknown, not healthy', async () => {
+  const ipcMain = makeFakeIpcMain()
+  const win = makeFakeWindow()
+  const probes = makeProbes()
+
+  const result = waitForSessionWindowFunctionallyReady(
+    win as any,
+    { profile: 'prof-a', sessionId: 's1', probeTarget: { profile: 'prof-a', connectionId: null } },
+    { readiness: readinessFor(ipcMain), probeBackendHealth: probes.probe as any, timeoutMs: 60 }
+  )
+
+  probes.calls[0].ctl.resolve()
+  await tick()
+  // A routed report on another connection supersedes the confirmed launch probe;
+  // the probe started for it never answers.
+  ready(ipcMain, { ok: true, attempt: 1, profile: 'prof-a', connectionId: 'conn-x', sessionId: 's1' })
+  assert.equal(probes.calls.length, 2)
+
+  const r = await result
+
+  assert.equal(r.timedOut, true)
+  assert.equal(r.backendHealthy, false)
 })

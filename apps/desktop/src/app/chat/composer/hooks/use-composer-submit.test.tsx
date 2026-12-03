@@ -4,7 +4,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { $clarifyRequests } from '@/store/clarify'
-import type { ComposerAttachment } from '@/store/composer'
+import {
+  $composerAttachments,
+  adoptNewSessionDraft,
+  announceNewSessionDraftKey,
+  clearSessionDraft,
+  type ComposerAttachment,
+  stashSessionDraft
+} from '@/store/composer'
 import { clearQueuedPrompts, getQueuedPrompts } from '@/store/composer-queue'
 import {
   clearAllPrompts,
@@ -18,6 +25,7 @@ import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTest
 import { type ComposerTarget, requestComposerSubmit } from '../focus'
 import { ComposerScopeProvider, ComposerSurfaceProvider, MAIN_COMPOSER_SCOPE } from '../scope'
 
+import type { ComposerNewChat } from './use-composer-draft'
 import { useComposerSubmit } from './use-composer-submit'
 
 interface SubmitHarnessOptions {
@@ -53,6 +61,11 @@ function renderSubmitHook({
   editor.dataset.slot = 'composer-rich-input'
   editor.textContent = text
   const editorRef = { current: editor }
+  // Stable, like the composer's real useRef: a test can move it to simulate a scope swap mid-flight.
+  const queueKeyRef: { current: string | null } = { current: sessionKey }
+  // This composer's per-new-chat object (use-composer-draft): setting `storedKey` simulates the composer's own swap
+  // re-homing the new chat a pending request was sent from.
+  const newChatRef: { current: ComposerNewChat } = { current: { storedKey: null } }
   const onCancel = vi.fn()
   const onSteer = vi.fn(async () => true)
   const onSteerHidden = vi.fn(async () => true)
@@ -98,7 +111,7 @@ function renderSubmitHook({
     () =>
       useComposerSubmit({
         activeQueueSessionKey: sessionKey,
-        activeQueueSessionKeyRef: { current: sessionKey },
+        activeQueueSessionKeyRef: queueKeyRef,
         attachments,
         busy,
         compacting,
@@ -111,6 +124,7 @@ function renderSubmitHook({
         focusInput: vi.fn(),
         inputDisabled,
         loadIntoComposer,
+        newChatRef,
         onCancel,
         onSteer,
         onSteerHidden,
@@ -127,8 +141,12 @@ function renderSubmitHook({
 
   return {
     clearDraft,
+    draftRef,
+    editorRef,
     hook,
     onCancel,
+    queueKeyRef,
+    newChatRef,
     onSteer,
     onSteerHidden,
     onSubmit,
@@ -362,6 +380,54 @@ describe('useComposerSubmit busy-turn routing', () => {
     expect(onSubmit).not.toHaveBeenCalled()
   })
 
+  // Enter clears the composer before the steer settles. With no queue key (a new chat before its stored id
+  // lands — index.tsx `activeQueueSessionKey`) a refused or failed steer cannot be re-queued, so the words must
+  // come back to the composer, like a rejected send does in dispatchSubmit.
+  it.each(['refuses', 'throws'] as const)(
+    'puts a steer the gateway %s back in the composer when no queue key can hold it',
+    async outcome => {
+      const { clearDraft, hook, loadIntoComposer, onSteer, stashAt } = renderSubmitHook({
+        busy: true,
+        sessionKey: null,
+        text: 'change course'
+      })
+
+      if (outcome === 'refuses') {
+        onSteer.mockResolvedValue(false)
+      } else {
+        onSteer.mockRejectedValue(new Error('steer failed'))
+      }
+
+      act(() => {
+        hook.result.current.submitDraft()
+      })
+
+      await waitFor(() => expect(loadIntoComposer).toHaveBeenCalledWith('change course', []))
+      expect(onSteer).toHaveBeenCalledExactlyOnceWith('change course')
+      expect(clearDraft).toHaveBeenCalledTimes(1)
+      expect(stashAt).toHaveBeenCalledWith(null, 'change course', [])
+    }
+  )
+
+  it('re-queues a refused steer that has a queue key and does not also restore it', async () => {
+    const { hook, loadIntoComposer, onSteer, stashAt } = renderSubmitHook({ busy: true, text: 'change course' })
+    onSteer.mockResolvedValue(false)
+
+    try {
+      act(() => {
+        hook.result.current.submitDraft()
+      })
+
+      await waitFor(() =>
+        expect(getQueuedPrompts('stored-session').map(({ text }) => text)).toEqual(['change course'])
+      )
+      expect(loadIntoComposer).not.toHaveBeenCalled()
+      expect(stashAt).not.toHaveBeenCalled()
+    } finally {
+      clearQueuedPrompts('stored-session')
+    }
+  })
+
   it('queues a plain-text follow-up while the active turn is compacting', () => {
     const { hook, onCancel, onSteer, onSubmit, queueCurrentDraft } = renderSubmitHook({
       busy: true,
@@ -462,6 +528,226 @@ describe('useComposerSubmit busy-turn routing', () => {
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('hello', expect.objectContaining({ composerScope: 'stored-session' }))
     )
+  })
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+
+  return { promise, reject, resolve }
+}
+
+type SubmitHarness = ReturnType<typeof renderSubmitHook>
+
+// What the user does in the live composer after Enter cleared it, while the reply is still pending.
+function typeIntoComposer(harness: SubmitHarness, text: string) {
+  harness.draftRef.current = text
+  harness.editorRef.current.textContent = text
+}
+
+// Codex BLK-1: a refused or failed send/steer comes back WITHOUT overwriting what the user typed or attached while
+// it was pending, and never into another session's editor. Every reply here settles after the arrange step.
+describe('useComposerSubmit restore keeps what the user did while the reply was pending', () => {
+  const laterAttachment: ComposerAttachment = { id: 'later-doc', kind: 'file', label: 'later.txt' }
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $composerAttachments.set([])
+
+    for (const key of [null, 'stored-session', 'other-session', 'fresh-id', 'chat-a', 'chat-c']) {
+      clearSessionDraft(key)
+    }
+  })
+
+  // A typed steer in a new chat (no queue key), refused or failed only after `arrange` ran.
+  async function steerSettlingLater(arrange: (harness: SubmitHarness) => void, outcome: 'refuses' | 'throws') {
+    const harness = renderSubmitHook({ busy: true, sessionKey: null, text: 'change course' })
+    const reply = deferred<boolean>()
+    harness.onSteer.mockReturnValue(reply.promise)
+
+    act(() => {
+      harness.hook.result.current.submitDraft()
+    })
+    expect(harness.onSteer).toHaveBeenCalledExactlyOnceWith('change course')
+
+    arrange(harness)
+
+    await act(async () => {
+      if (outcome === 'refuses') {
+        reply.resolve(false)
+      } else {
+        reply.reject(new Error('steer failed'))
+      }
+    })
+
+    return harness
+  }
+
+  // A plain send (in a stored session unless `options` says otherwise), rejected only after `arrange` ran.
+  async function sendRejectedLater(arrange: (harness: SubmitHarness) => void, options: SubmitHarnessOptions = {}) {
+    const harness = renderSubmitHook({ text: 'hello', ...options })
+    const reply = deferred<boolean>()
+    harness.onSubmit.mockReturnValue(reply.promise)
+
+    act(() => {
+      harness.hook.result.current.submitDraft()
+    })
+    expect(harness.onSubmit).toHaveBeenCalledTimes(1)
+
+    arrange(harness)
+
+    await act(async () => {
+      reply.resolve(false)
+    })
+
+    return harness
+  }
+
+  it.each(['refuses', 'throws'] as const)(
+    'keeps text typed while a steer the gateway %s was pending: refused words first, then the newer ones',
+    async outcome => {
+      const { loadIntoComposer, stashAt } = await steerSettlingLater(h => typeIntoComposer(h, 'newer words'), outcome)
+
+      await waitFor(() => expect(stashAt).toHaveBeenCalledWith(null, 'change course\n\nnewer words', []))
+      expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('change course\n\nnewer words', [])
+    }
+  )
+
+  it('keeps an attachment added while a refused steer was pending', async () => {
+    const { loadIntoComposer, stashAt } = await steerSettlingLater(
+      () => $composerAttachments.set([laterAttachment]),
+      'refuses'
+    )
+
+    await waitFor(() => expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('change course', [laterAttachment]))
+    expect(stashAt).toHaveBeenCalledWith(null, 'change course', [laterAttachment])
+  })
+
+  it("leaves another session's editor alone when the user switched away before the steer was refused", async () => {
+    const { loadIntoComposer, stashAt } = await steerSettlingLater(h => {
+      h.queueKeyRef.current = 'other-session'
+      typeIntoComposer(h, "the other session's draft")
+    }, 'refuses')
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalledWith(null, 'change course', []))
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+  })
+
+  it('treats a new chat that received its stored id while the steer was pending as the same chat', async () => {
+    const { loadIntoComposer, stashAt } = await steerSettlingLater(h => {
+      // This composer's own swap re-homed the new chat the steer was sent from.
+      h.newChatRef.current.storedKey = 'fresh-id'
+      h.queueKeyRef.current = 'fresh-id'
+    }, 'refuses')
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalledWith('fresh-id', 'change course', []))
+    expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('change course', [])
+  })
+
+  it('puts the words back when the steer handler throws synchronously', async () => {
+    const { hook, loadIntoComposer, onSteer, stashAt } = renderSubmitHook({
+      busy: true,
+      sessionKey: null,
+      text: 'change course'
+    })
+
+    onSteer.mockImplementation(() => {
+      throw new Error('sync steer failure')
+    })
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    await waitFor(() => expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('change course', []))
+    expect(stashAt).toHaveBeenCalledWith(null, 'change course', [])
+  })
+
+  it('keeps text typed while a rejected send was pending: rejected words first, then the newer ones', async () => {
+    const { loadIntoComposer, stashAt } = await sendRejectedLater(h => typeIntoComposer(h, 'newer words'))
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalledWith('stored-session', 'hello\n\nnewer words', []))
+    expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('hello\n\nnewer words', [])
+  })
+
+  it('stashes a rejected send ahead of what its chat stashed since, without touching the visible editor', async () => {
+    const { loadIntoComposer, stashAt } = await sendRejectedLater(h => {
+      stashSessionDraft('stored-session', 'typed before switching', [])
+      h.queueKeyRef.current = 'other-session'
+      typeIntoComposer(h, "the other session's draft")
+    })
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalledWith('stored-session', 'hello\n\ntyped before switching', []))
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+  })
+
+  it('puts the words back when the send handler throws synchronously', async () => {
+    const { hook, loadIntoComposer, onSubmit, stashAt } = renderSubmitHook({ text: 'hello' })
+
+    onSubmit.mockImplementation(() => {
+      throw new Error('sync send failure')
+    })
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    await waitFor(() => expect(loadIntoComposer).toHaveBeenCalledExactlyOnceWith('hello', []))
+    expect(stashAt).toHaveBeenCalledWith('stored-session', 'hello', [])
+  })
+
+  // Codex review of S6FIX (D1): a request captured in a new chat (`null`) may follow only ITS OWN chat onto a stored
+  // id. A stored id some other new chat or another composer was re-homed onto is a different chat: leave it alone.
+  it('keeps a refused steer out of an earlier new chat the user went back to (stale adoption marker)', async () => {
+    // Earlier in this window, new chat A received its stored id; this composer is now in new chat B.
+    announceNewSessionDraftKey('chat-a')
+    adoptNewSessionDraft('chat-a')
+
+    const { loadIntoComposer, stashAt } = await steerSettlingLater(h => {
+      h.queueKeyRef.current = 'chat-a'
+      typeIntoComposer(h, "chat A's draft")
+    }, 'refuses')
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalled())
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+    expect(stashAt).toHaveBeenCalledExactlyOnceWith(null, 'change course', [])
+  })
+
+  it('keeps a rejected send out of a chat another composer adopted while it was pending', async () => {
+    const { loadIntoComposer, stashAt } = await sendRejectedLater(
+      h => {
+        // Another tile's new chat C receives its stored id; this tile, still owed B's reply, then opens chat C.
+        announceNewSessionDraftKey('chat-c')
+        adoptNewSessionDraft('chat-c')
+        h.queueKeyRef.current = 'chat-c'
+        typeIntoComposer(h, "chat C's draft")
+      },
+      { sessionKey: null }
+    )
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalled())
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+    expect(stashAt).toHaveBeenCalledExactlyOnceWith(null, 'hello', [])
+  })
+
+  // Codex note (b): before D1 these words were parked in the shared `__new__` bucket, away from their own chat.
+  it('stashes a refused steer under the stored id its own new chat received when the user has moved on', async () => {
+    const { loadIntoComposer, stashAt } = await steerSettlingLater(h => {
+      h.newChatRef.current.storedKey = 'fresh-id'
+      h.queueKeyRef.current = 'other-session'
+      typeIntoComposer(h, "the other session's draft")
+    }, 'refuses')
+
+    await waitFor(() => expect(stashAt).toHaveBeenCalled())
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+    expect(stashAt).toHaveBeenCalledExactlyOnceWith('fresh-id', 'change course', [])
   })
 })
 

@@ -19,6 +19,7 @@ import {
   mainComposerScope,
   terminalContextBlocksFromDraft
 } from '@/store/composer'
+import { enqueueQueuedPrompt } from '@/store/composer-queue'
 import { $hudMode } from '@/store/hud'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
@@ -51,6 +52,7 @@ import {
   releaseSubmitInFlight,
   SessionRecoveryAborted,
   type SubmitTextOptions,
+  withRestartingLabel,
   withSessionBusyRetry,
   withSessionNotFoundResume
 } from './utils'
@@ -101,6 +103,29 @@ const MAIN_SUBMIT_SCOPE: NonNullable<SubmitPromptDeps['scope']> = {
 }
 
 /** The prompt submit pipeline, extracted from usePromptActions. */
+/**
+ * A send handed back to its home queue (a session-switch retarget), at most
+ * once. The entry it inserted is remembered by its id, so handing the SAME send
+ * back again inserts no twin, and never re-inserts one the drain already took
+ * (that would send it twice). A DIFFERENT send with the same text in the same
+ * millisecond is a different send and gets its own entry: no identity is
+ * guessed from content.
+ */
+export function createQueueHandBack(
+  homeQueueKey: string,
+  payload: Parameters<typeof enqueueQueuedPrompt>[1]
+): () => boolean {
+  let handedBackId: null | string = null
+
+  return () => {
+    if (handedBackId === null) {
+      handedBackId = enqueueQueuedPrompt(homeQueueKey, payload)?.id ?? null
+    }
+
+    return handedBackId !== null
+  }
+}
+
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -505,11 +530,95 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         )
       }
 
-      const abortForSessionSwitch = (optimisticSessionId: null | string): false => {
+      // Set the moment a prompt.submit leaves for the gateway. There is no
+      // per-message idempotency key on the wire, so a send whose submit may
+      // already have landed (a timeout, a recovery) is never handed elsewhere.
+      let submitWireAttempted = false
+
+      // A user who moves to another chat mid-submit has not withdrawn the send.
+      // Retarget it to the chat it was typed in instead of abandoning it: it
+      // goes onto that chat's own queue, keyed exactly as its composer keys it,
+      // and the queue drain delivers it there with every ownership and profile
+      // guard. Only for an interactive send whose composer belongs to this
+      // submit's target (a composer-prong mismatch stays fail-closed), with no
+      // staged chip still live in that composer, and never once a submit may
+      // have reached the gateway. A queue drain needs none of this: it sends
+      // first and removes second, so its entry is still queued.
+      // This send's own hand-back: made on its first retarget, and final from
+      // then on, whatever the guards say later. One send, one queued entry.
+      let handBack: (() => boolean) | null = null
+
+      const retargetToHomeQueue = (): boolean => {
+        if (handBack) {
+          return handBack()
+        }
+
+        const homeQueueKey = options?.composerScope
+
+        if (
+          !homeQueueKey ||
+          options?.fromQueue ||
+          submitWireAttempted ||
+          targetIsCurrentView() ||
+          (usingComposerAttachments && attachments.length > 0) ||
+          homeQueueKey !== resolveComposerSessionKey(startingStoredSessionId, $sessions.get())
+        ) {
+          return false
+        }
+
+        handBack = createQueueHandBack(homeQueueKey, {
+          attachments,
+          // Back in by the time it was sent, so a prompt queued after it
+          // while it was in flight still drains after it.
+          queuedAt: Math.round(submittedAt * 1000),
+          text: rawText,
+          ...(options?.displayText ? { displayText: options.displayText } : {}),
+          ...(options?.displayKind ? { displayKind: options.displayKind } : {})
+        })
+
+        return handBack()
+      }
+
+      const abortForSessionSwitch = (optimisticSessionId: null | string): boolean => {
         dropOptimistic(optimisticSessionId)
         releaseBusy()
 
+        if (retargetToHomeQueue()) {
+          submitTrace('submit.retargeted', { traceId, queueKey: options?.composerScope, sessionId: optimisticSessionId })
+
+          return true
+        }
+
         return bail('session-switch-drift', { sessionId: optimisticSessionId })
+      }
+
+      // A send that cannot reach the database while its chat is on screen must
+      // leave a visible error (B4), not vanish: the user's bubble stays, an
+      // error bubble follows it in the open transcript (no errorSurface, so the
+      // card offers Retry), and dispatchSubmit's restoreUnsent puts the words
+      // back in the composer. The bubble says only the generic copy: backend
+      // error text can name private paths, so it stays out of the transcript.
+      // Retry is the user's click; nothing resends on its own.
+      const failVisibly = (err: unknown, fallback: string, reason: string): false => {
+        releaseBusy()
+
+        if (targetIsCurrentView()) {
+          const occurredAt = Date.now() / 1000
+
+          scope.setMessages(current => [
+            ...current,
+            {
+              id: `assistant-error-${Date.now()}`,
+              role: 'assistant',
+              parts: [],
+              error: withRestartingLabel(fallback),
+              completedAt: occurredAt,
+              timestamp: occurredAt
+            }
+          ])
+        }
+
+        return bail(reason, { error: String((err as Error | undefined)?.message ?? err ?? '').slice(0, 200) })
       }
 
       // Foreground-only state: a background queue drain must never write the
@@ -575,8 +684,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // would fork a contextless chat against whichever profile is active.
         try {
           await resumeStoredSession(routedStoredSessionId)
-        } catch {
-          return abortForSessionSwitch(null)
+        } catch (err) {
+          return sessionDriftReason()
+            ? abortForSessionSwitch(null)
+            : failVisibly(err, copy.sessionUnavailable, 'routed-resume-threw')
         }
 
         const routedResumeDrift = sessionDriftReason()
@@ -661,13 +772,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               activeSessionIdRef.current = sessionId
             }
           }
-        } catch {
+        } catch (err) {
           // A target stored conversation is not a new-chat draft. If its
           // runtime cannot be rebound, stop here rather than silently replacing
-          // it with a contextless session (#55578). For a background/queued
-          // drain this abort is a no-op on foreground state (both helpers are
-          // targetIsCurrentView-guarded) and simply drops the queued send.
-          return abortForSessionSwitch(null)
+          // it with a contextless session (#55578), and visibly: a resume
+          // refused because the history cannot be read (5000) or the database
+          // is down must not make the send vanish. A user who moved away
+          // mid-resume is drift instead. For a background/queued drain both
+          // helpers are no-ops on foreground state (targetIsCurrentView-guarded)
+          // and its entry stays queued: a drain sends first and removes second.
+          return sessionDriftReason()
+            ? abortForSessionSwitch(null)
+            : failVisibly(err, copy.sessionUnavailable, 'resume-threw')
         }
 
         const resumeSettleDrift = sessionDriftReason()
@@ -679,7 +795,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         }
 
         if (!sessionId) {
-          return abortForSessionSwitch(null)
+          return failVisibly(null, copy.sessionUnavailable, 'resume-no-session')
         }
 
         seedOptimistic(sessionId)
@@ -689,14 +805,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         try {
           sessionId = await createBackendSessionForSend(bubbleText)
         } catch (err) {
-          dropOptimistic(null)
-          releaseBusy()
-
-          if (targetIsCurrentView()) {
-            notifyError(err, copy.sessionUnavailable)
-          }
-
-          return bail('create-session-threw', { error: String((err as Error | undefined)?.message ?? err).slice(0, 200) })
+          return sessionDriftReason()
+            ? abortForSessionSwitch(null)
+            : failVisibly(err, copy.sessionUnavailable, 'create-session-threw')
         }
 
         if (!sessionId) {
@@ -711,14 +822,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             return abortForSessionSwitch(null)
           }
 
-          dropOptimistic(null)
-          releaseBusy()
-
-          if (targetIsCurrentView()) {
-            notify({ kind: 'error', title: copy.sessionUnavailable, message: copy.createSessionFailed })
-          }
-
-          return bail('create-session-null')
+          return failVisibly(null, copy.createSessionFailed, 'create-session-null')
         }
 
         // A successful create re-homes selection + route to the chat it just
@@ -822,6 +926,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             recoverStoredSessionId,
             liveId =>
               withSessionBusyRetry(() => {
+                submitWireAttempted = true
                 submitTrace('submit.rpc', { traceId, sessionId: liveId, storedSessionId: recoverStoredSessionId })
 
                 return requestGateway('prompt.submit', submitParams(liveId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
@@ -913,7 +1018,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 id: `assistant-error-${Date.now()}`,
                 role: 'assistant',
                 parts: [],
-                error: message || copy.promptFailed,
+                error: withRestartingLabel(message || copy.promptFailed),
                 ...(notOwned && { errorSurface: { layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false } }),
                 branchGroupId: state.pendingBranchGroup ?? undefined,
                 completedAt: occurredAt,

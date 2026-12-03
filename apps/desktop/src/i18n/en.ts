@@ -157,6 +157,23 @@ export const en: Translations = {
       reopenHaltedMessage: (restored, total, profile) =>
         `Restored ${restored} of ${total} windows. The "${profile}" backend stopped responding, so reopening paused to avoid overloading it.`,
       reopenHaltedRetry: 'Retry remaining windows',
+      reopenInterruptedTitle: "Reopening windows didn't finish",
+      reopenInterruptedMessage: count =>
+        `${count} saved ${count === 1 ? 'window was' : 'windows were'} not reopened before Hermes closed. Nothing reopens until you retry.`,
+      reopenUnreadableMessage:
+        "Hermes couldn't read which saved windows were left to reopen, so it reopened none of them. Use “Reopen saved session windows” to start again from your saved windows.",
+      reopenExhaustedMessage: max =>
+        `Reopening was retried ${max} times without finishing, so Hermes stopped retrying. Use “Reopen saved session windows” to start again from your saved windows.`,
+      reopenNothingMessage: 'There are no saved windows left to reopen.',
+      reopenLayoutUnreadableMessage:
+        "Hermes couldn't read your saved windows, so it reopened none of them. The windows left to reopen are kept; retry once the saved windows can be read.",
+      reopenPersistFailedMessage:
+        "Hermes couldn't save its reopening progress, so it stopped before opening more windows. Use “Reopen saved session windows” to start again from your saved windows.",
+      reopenSkippedMessage: (restored, total) =>
+        `Restored ${restored} of ${total} windows. The rest weren't ready in time and were skipped while the backend kept responding. Retry to try them again.`,
+      reopenRetryFailedTitle: "Couldn't retry reopening windows",
+      reopenRetryFailedMessage:
+        'The remaining windows were not reopened. Use “Reopen saved session windows” to start again from your saved windows.',
       gatewayConnectionLost: 'Hermes lost its connection',
       gatewayConnectionLostDetail:
         'Still trying to reconnect. You can keep reading and drafting. If this keeps up, reconnect now or check your connection settings.',
@@ -315,6 +332,26 @@ export const en: Translations = {
   remoteDisplayBanner: {
     message: reason =>
       `Software rendering active — remote display detected (${reason}). GPU acceleration is disabled to prevent flickering.`
+  },
+
+  hostCommitPressure: {
+    warningTitle: 'System commit went above 85%',
+    restartTitle: 'System commit stayed above 90% for a minute or more',
+    reading: (percent, committed, limit) =>
+      `${percent} of the Windows commit limit is in use (${committed} of ${limit}). Windows can become unstable when commit runs out; closing apps you don't need frees it.`,
+    readingUnavailable: (reason, lastPercent) =>
+      lastPercent
+        ? `The current commit reading is unavailable (${reason}). The last reading was ${lastPercent}.`
+        : `The current commit reading is unavailable (${reason}).`,
+    restartAdvice: command =>
+      `Restarting the Hermes backend may free memory: run "${command}" from the command palette when it suits you. Hermes won't restart it by itself.`,
+    consumers: list => `Top private commit: ${list}`,
+    consumer: (name, size, count) => (count > 1 ? `${name} ×${count} ${size}` : `${name} ${size}`),
+    consumersUnavailable: reason => `Top consumers unavailable (${reason}).`,
+    notReadYet: 'not read yet',
+    monitorUnavailableTitle: 'System commit unavailable',
+    monitorUnavailable: reason =>
+      `Hermes can't read system commit right now (${reason}), so high-commit warnings are paused until it can.`
   },
 
   billingBlock: {
@@ -4542,6 +4579,13 @@ export const en: Translations = {
       "Too many bots are running at once for this computer's limit. Raise the limit in Settings → Advanced, or wait for one to finish and retry.",
     poolSlotTimeoutOpenSettings: 'Open Advanced Settings',
     resumeRetry: 'Retry',
+    historyReloadBody:
+      "Couldn't read this chat's history from the database. What you see is the copy already on screen, and it may be out of date.",
+    historyReloadAction: 'Reload from database',
+    resumeFailedEmptyBody:
+      "Couldn't load this chat because the connection to this session failed. Check that the gateway is running, then retry.",
+    resumeFailedSavedHistoryBody:
+      "This chat's saved history is shown, but the connection to this session failed. Check that the gateway is running, then retry.",
     nothingToBranch: 'Nothing to branch',
     branchNeedsChat: 'Start or resume a chat before branching.',
     sessionBusy: 'Session busy',

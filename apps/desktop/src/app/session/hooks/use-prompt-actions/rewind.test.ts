@@ -1,3 +1,4 @@
+import { JsonRpcGatewayError } from '@hermes/shared'
 import { describe, expect, it } from 'vitest'
 
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
@@ -497,12 +498,22 @@ describe('resolveDurableRowId', () => {
     expect(await resolveDurableRowId(request, 'sid', 'same text', 1)).toBe(13)
   })
 
-  it('returns undefined on gateway failure or empty text', async () => {
+  it('treats an unreadable history as a failure, not as "no match", and keeps the backend detail out (S8 item 3)', async () => {
     const failing = (async () => {
-      throw new Error('boom')
+      throw new JsonRpcGatewayError('session history could not be read: /home/someone/.hermes/state.db is locked', {
+        code: 5000
+      })
     }) as <T>(method: string) => Promise<T>
 
-    expect(await resolveDurableRowId(failing, 'sid', 'text', 0)).toBeUndefined()
+    const error = await resolveDurableRowId(failing, 'sid', 'text', 0).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).name).toBe('DurableHistoryUnreadableError')
+    expect((error as Error).message).toContain('session history could not be read')
+    expect((error as Error).message).not.toContain('/home/someone')
+  })
+
+  it('returns undefined on empty text without reading the history', async () => {
     expect(await resolveDurableRowId(gatewayWith([]), 'sid', '   ', 0)).toBeUndefined()
   })
 })
@@ -706,5 +717,46 @@ describe('optimistic rewind/reload turn-clock seeding (#86795)', () => {
     expect(next.busy).toBe(true)
     expect(next.turnLive).toBe(false)
     expect(next.turnStartedAt).toBeGreaterThanOrEqual(before)
+  })
+})
+
+describe('runRewindSubmit with an unreadable history (S8 item 3)', () => {
+  it('fails visibly instead of plain-resubmitting when the history cannot be read (5000), and guesses no cut', async () => {
+    const calls: string[] = []
+
+    const gateway = (async (method: string) => {
+      calls.push(method)
+
+      if (method === 'session.history') {
+        throw new JsonRpcGatewayError('session history could not be read: /home/someone/.hermes/state.db is locked', {
+          code: 5000
+        })
+      }
+
+      return { status: 'streaming' }
+    }) as <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
+
+    const outcome = await runRewindSubmit(
+      gateway,
+      'sid',
+      'fixed prompt',
+      5,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'typo prompt'
+    ).then(
+      () => null,
+      (caught: unknown) => caught
+    )
+
+    // The callers' existing catch rolls the optimistic edit back and shows this error.
+    expect(outcome).toBeInstanceOf(Error)
+    expect((outcome as Error).message).toContain('session history could not be read')
+    expect((outcome as Error).message).not.toContain('/home/someone')
+    // Nothing was sent: no plain resubmit, and no guessed truncation.
+    expect(calls).not.toContain('prompt.submit')
+    expect(calls).not.toContain('session.interrupt')
   })
 })

@@ -2,6 +2,7 @@ import { atom } from 'nanostores'
 
 import { deriveDraftTitle } from '@/lib/draft-title'
 import { triggerHaptic } from '@/lib/haptics'
+import { readJson, writeJson } from '@/lib/storage'
 
 export interface ComposerAttachment {
   id: string
@@ -173,11 +174,23 @@ export const mainComposerScope = createComposerAttachmentScope($composerAttachme
 
 // Per-thread draft stash for the decoupled composer. Session lifecycle never
 // touches this — only ChatBar's scope swap reads/writes it. Text mirrors to
-// localStorage; attachments are memory-only (blobs, upload state).
+// localStorage; staged attachment chips mirror to their own key below, never
+// with their blobs or upload state.
 export const SESSION_DRAFTS_STORAGE_KEY = 'hermes:composer-drafts:v3'
 
 const NEW_SESSION_DRAFT_KEY = '__new__'
 const MAX_PERSISTED_DRAFTS = 50
+/** Staged attachment chips for the persisted drafts. A SEPARATE key from the
+ *  text above, which is a Record<string, string> other code already depends on.
+ *  Scoped per STORED SESSION, exactly like the text key — never per profile, so
+ *  no profile-rename migration applies (apps/desktop/AGENTS.md). */
+export const SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY = 'hermes:composer-draft-attachments:v1'
+const MAX_PERSISTED_ATTACHMENTS_PER_DRAFT = 12
+const MAX_PERSISTED_ATTACHMENT_LABEL = 400
+/** Kinds whose content is recoverable after a relaunch. 'terminal' is excluded:
+ *  its text lives in $composerTerminalSelections, a memory-only atom, so a
+ *  restored terminal chip would silently send no terminal context. */
+const PERSISTABLE_ATTACHMENT_KINDS = new Set<ComposerAttachment['kind']>(['file', 'folder', 'image', 'url'])
 const EMPTY_SESSION_DRAFT: SessionDraft = { attachments: [], text: '' }
 
 export interface SessionDraft {
@@ -203,18 +216,93 @@ const cloneDraft = (draft: SessionDraft): SessionDraft => ({
   text: draft.text
 })
 
+/** What survives a relaunch: the durable locator and the label, never the heavy
+ *  blobs and never the staging state. previewUrl/thumbnailUrl are multi-MB data
+ *  URLs that would blow the quota and take the TEXT down with them.
+ *  attachedSessionId and uploadState are deliberately dropped: a stale
+ *  attachedSessionId would make submit skip re-upload and point at a staging ref
+ *  from a dead backend process, and a stale uploadState:'uploading' would paint a
+ *  permanent spinner AND permanently suppress re-staging (the eager-upload gate in
+ *  app/session/hooks/use-prompt-actions/index.ts requires both to be absent).
+ *  Stripped, a restored chip re-stages from `path` on the next real submit. */
+export function persistableDraftAttachment(attachment: ComposerAttachment): ComposerAttachment | null {
+  if (!PERSISTABLE_ATTACHMENT_KINDS.has(attachment.kind)) {
+    return null
+  }
+
+  const locator = attachment.path?.trim() || attachment.refText?.trim()
+
+  if (!attachment.id || !locator) {
+    return null
+  }
+
+  return {
+    id: attachment.id,
+    kind: attachment.kind,
+    label: attachment.label.slice(0, MAX_PERSISTED_ATTACHMENT_LABEL),
+    ...(attachment.detail ? { detail: attachment.detail.slice(0, MAX_PERSISTED_ATTACHMENT_LABEL) } : {}),
+    ...(attachment.refText ? { refText: attachment.refText } : {}),
+    ...(attachment.path ? { path: attachment.path } : {})
+  }
+}
+
+/** Validates one persisted record. Anything unexpected yields [] for that key:
+ *  a hand-edited or truncated value must never throw into module init. */
+export function parsePersistedDraftAttachments(value: unknown): ComposerAttachment[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+
+  return value
+    .flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return []
+      }
+
+      const raw = item as Partial<ComposerAttachment>
+
+      if (typeof raw.id !== 'string' || typeof raw.label !== 'string' || typeof raw.kind !== 'string') {
+        return []
+      }
+
+      const kept = persistableDraftAttachment({
+        id: raw.id,
+        kind: raw.kind as ComposerAttachment['kind'],
+        label: raw.label,
+        ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+        ...(typeof raw.refText === 'string' ? { refText: raw.refText } : {}),
+        ...(typeof raw.path === 'string' ? { path: raw.path } : {})
+      })
+
+      return kept ? [kept] : []
+    })
+    .slice(0, MAX_PERSISTED_ATTACHMENTS_PER_DRAFT)
+}
+
 function loadPersistedDraftTexts(): [string, SessionDraft][] {
+  const attachmentsByKey = readJson<Record<string, unknown>>(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY)
+
+  const chipsByKey =
+    attachmentsByKey && typeof attachmentsByKey === 'object' && !Array.isArray(attachmentsByKey)
+      ? attachmentsByKey
+      : null
+
+  const stagedFor = (key: string): ComposerAttachment[] =>
+    chipsByKey ? parsePersistedDraftAttachments(chipsByKey[key]) : []
+
   try {
     const raw = window.localStorage.getItem(SESSION_DRAFTS_STORAGE_KEY)
+    const texts = raw ? (JSON.parse(raw) as Record<string, string>) : {}
+    // An attachment-only draft may have no text entry: its chips alone bring it
+    // back (B3). Text keys first, in their saved MRU order.
+    const keys = new Set([...Object.keys(texts), ...(chipsByKey ? Object.keys(chipsByKey) : [])])
 
-    if (!raw) {
-      return []
-    }
+    return [...keys].flatMap(key => {
+      const attachments = stagedFor(key)
+      const text = typeof texts[key] === 'string' ? texts[key] : ''
 
-    return Object.entries(JSON.parse(raw) as Record<string, string>).map(([key, text]) => [
-      key,
-      { attachments: [], text }
-    ])
+      return text || attachments.length > 0 ? [[key, { attachments, text }] as [string, SessionDraft]] : []
+    })
   } catch {
     return []
   }
@@ -295,6 +383,51 @@ function publishDraftTitle(key: string, title: string): void {
   $draftTitles.set(next)
 }
 
+/** A restored chip with the live-only fields this window still holds for it put
+ *  back on top: the blobs, the upload staging and the occurrence identity that
+ *  no snapshot carries. */
+function withLiveFields(restored: ComposerAttachment, local: ComposerAttachment): ComposerAttachment {
+  const { attachedSessionId, occurrenceId, previewUrl, thumbnailUrl, titlePreview, uploadState } = local
+
+  return {
+    ...restored,
+    ...(attachedSessionId === undefined ? {} : { attachedSessionId }),
+    ...(occurrenceId === undefined ? {} : { occurrenceId }),
+    ...(previewUrl === undefined ? {} : { previewUrl }),
+    ...(thumbnailUrl === undefined ? {} : { thumbnailUrl }),
+    ...(titlePreview === undefined ? {} : { titlePreview }),
+    ...(uploadState === undefined ? {} : { uploadState })
+  }
+}
+
+/** One draft's chips after another window's write: see reloadPersistedDrafts. */
+function mergeReloadedAttachments(local: ComposerAttachment[], incoming: ComposerAttachment[]): ComposerAttachment[] {
+  const incomingById = new Map(incoming.map(restored => [restored.id, restored]))
+
+  // The local chips a snapshot can speak for: persistable ones, up to the bound
+  // persistDraftAttachments writes. It says nothing about the others.
+  const representable = new Set(
+    local
+      .filter(attachment => persistableDraftAttachment(attachment))
+      .slice(0, MAX_PERSISTED_ATTACHMENTS_PER_DRAFT)
+      .map(attachment => attachment.id)
+  )
+
+  const kept = local.flatMap(attachment => {
+    if (!representable.has(attachment.id)) {
+      return [attachment]
+    }
+
+    const restored = incomingById.get(attachment.id)
+
+    return restored ? [withLiveFields(restored, attachment)] : []
+  })
+
+  const keptIds = new Set(kept.map(attachment => attachment.id))
+
+  return [...kept, ...incoming.filter(restored => !keptIds.has(restored.id))]
+}
+
 /**
  * Re-read the persisted drafts written by ANOTHER window into this one's map.
  *
@@ -304,15 +437,24 @@ function publishDraftTitle(key: string, title: string): void {
  * whichever window mounted first keeps its stale copy forever, so text typed
  * in the HUD is simply gone when you return to the app.
  *
- * Merge, don't clobber — the local map may hold attachments (never persisted)
- * that the incoming text-only snapshot can't know about.
+ * Merge, don't clobber. The incoming snapshot decides the text and which of
+ * the chips it can carry exist: a chip removed in the other window is removed
+ * here, so this window's next save cannot write it back, and a chip added there
+ * appears here. This window keeps what no snapshot carries: the blobs, upload
+ * state and occurrence of a chip that is still present, and the chips a
+ * snapshot cannot hold at all (terminal chips, chips with nothing to restore
+ * from, and any past the persisted bound).
  */
 export function reloadPersistedDrafts(): void {
   const incoming = new Map(loadPersistedDraftTexts())
 
   for (const [key, draft] of incoming) {
     const local = draftsBySession.get(key)
-    draftsBySession.set(key, local?.attachments.length ? { ...local, text: draft.text } : draft)
+
+    draftsBySession.set(key, {
+      attachments: mergeReloadedAttachments(local?.attachments ?? [], draft.attachments),
+      text: draft.text
+    })
     publishDraftTitle(key, deriveDraftTitle(draft.text))
   }
 
@@ -326,10 +468,11 @@ export function reloadPersistedDrafts(): void {
 }
 
 // localStorage `storage` events fire across Electron BrowserWindows of the
-// same origin, so the other window's write is the sync signal.
+// same origin, so the other window's write is the sync signal. Either key: a
+// chip added or removed with the text unchanged writes only the chip key.
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', event => {
-    if (event.key === SESSION_DRAFTS_STORAGE_KEY) {
+    if (event.key === SESSION_DRAFTS_STORAGE_KEY || event.key === SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY) {
       reloadPersistedDrafts()
     }
   })
@@ -375,12 +518,30 @@ export function onComposerDraftSyncRequest(handler: (detail: ComposerDraftSyncDe
   return () => window.removeEventListener(DRAFT_SYNC_EVENT, listener)
 }
 
+/** A draft's chips in the form a reload can restore (no blobs, no terminal
+ *  chips), capped at MAX_PERSISTED_ATTACHMENTS_PER_DRAFT. */
+function persistedChipsOf(draft: SessionDraft): ComposerAttachment[] {
+  return draft.attachments
+    .flatMap(attachment => {
+      const kept = persistableDraftAttachment(attachment)
+
+      return kept ? [kept] : []
+    })
+    .slice(0, MAX_PERSISTED_ATTACHMENTS_PER_DRAFT)
+}
+
+/** The drafts a reload restores, MRU-bounded: any with text, or with a chip a
+ *  reload can restore, so an attachment-only draft survives too (B3). Both
+ *  stores below persist exactly these keys. */
+function persistedDrafts(): [string, SessionDraft][] {
+  return [...draftsBySession]
+    .filter(([, draft]) => draft.text || persistedChipsOf(draft).length > 0)
+    .slice(-MAX_PERSISTED_DRAFTS)
+}
+
 function persistDraftTexts() {
   try {
-    const entries = [...draftsBySession]
-      .filter(([, draft]) => draft.text)
-      .slice(-MAX_PERSISTED_DRAFTS)
-      .map(([key, draft]) => [key, draft.text] as const)
+    const entries = persistedDrafts().map(([key, draft]) => [key, draft.text] as const)
 
     if (entries.length === 0) {
       window.localStorage.removeItem(SESSION_DRAFTS_STORAGE_KEY)
@@ -390,6 +551,19 @@ function persistDraftTexts() {
   } catch {
     // Best-effort only — quota/private-mode must never break typing.
   }
+}
+
+/** Mirrors persistDraftTexts: the same MRU-bounded drafts, text-bearing or
+ *  attachment-only, only their persistable chips. A null write removes the key
+ *  when nothing is staged. */
+function persistDraftAttachments() {
+  const entries = persistedDrafts().flatMap(([key, draft]) => {
+    const staged = persistedChipsOf(draft)
+
+    return staged.length > 0 ? [[key, staged] as const] : []
+  })
+
+  writeJson(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY, entries.length === 0 ? null : Object.fromEntries(entries))
 }
 
 export function stashSessionDraft(scope: string | null | undefined, text: string, attachments: ComposerAttachment[]) {
@@ -407,6 +581,7 @@ export function stashSessionDraft(scope: string | null | undefined, text: string
   }
 
   persistDraftTexts()
+  persistDraftAttachments()
   publishDraftTitle(key, deriveDraftTitle(text))
 }
 
@@ -470,12 +645,18 @@ export function announceNewSessionDraftKey(toKey: string | null | undefined): vo
   announcedNewSessionDraftKey = toKey?.trim() || null
 }
 
-/** Consume the announcement; move the `__new__` draft when it names `toKey`. */
+/** Consume the announcement. True when it named `toKey`; the `__new__` draft, if any, then moves there. */
 export function adoptNewSessionDraft(toKey: string | null | undefined): boolean {
   const announced = announcedNewSessionDraftKey
   announcedNewSessionDraftKey = null
 
-  return !!announced && announced === toKey?.trim() && migrateSessionDraft(null, toKey)
+  if (!announced || announced !== toKey?.trim()) {
+    return false
+  }
+
+  migrateSessionDraft(null, toKey)
+
+  return true
 }
 
 /**

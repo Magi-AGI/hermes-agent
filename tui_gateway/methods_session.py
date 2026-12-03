@@ -1965,12 +1965,17 @@ def _(rid, params: dict, session: dict) -> dict:
                     logger.debug("session.history size guard failed for %s", session["session_key"], exc_info=True)
                 # include_row_ids: the durable row id is how clients address a persisted turn (reactions,
                 # truncation targets); _history_to_messages forwards it.
-                with contextlib.suppress(Exception):
+                try:
                     # The projection in _history_to_messages only forwards row_id when the row carries a
                     # stamp, so an unstamped read here silently strips the one durable address clients can
                     # use. See #87059.
                     history = db.get_messages_as_conversation(
                         session["session_key"], include_ancestors=True, include_row_ids=True)
+                except Exception as exc:
+                    logger.warning("session.history read failed for %s: %s", session["session_key"], exc)
+                    return _err(rid, 5000, f"session history could not be read: {exc}")
+            else:  # as the tail arm: an unavailable store is an error; memory is never served as durable history
+                return _err(rid, 5000, "session history could not be read: its database is unavailable")
     return _ok(rid, {"count": len(history), "messages": _history_to_messages(history)})
 
 

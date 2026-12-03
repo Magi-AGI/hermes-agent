@@ -88,6 +88,12 @@ export function reopenedWindowPolicy(created: boolean): {
 export interface ReopenGateResult {
   ok: boolean
   reason?: string
+  /** Set only when the window was not ready in time (S3 criterion 2.6). */
+  timedOut?: true
+  /** With `timedOut`: whether the independent health probe had confirmed the
+   *  backend by then. Not confirmed (pending, superseded) is false: unknown is
+   *  never treated as healthy. */
+  backendHealthy?: boolean
 }
 
 export interface ReopenGateWindow {
@@ -466,8 +472,15 @@ export function waitForSessionWindowFunctionallyReady(
           // Never authorizes a probe (there is no resolved route to probe); a
           // probe bound to an earlier report no longer counts. Only the launch
           // probe (saved opening route, bound to no report) survives, for the
-          // first routed report to claim.
-          if (probeIdentity !== LAUNCH) {
+          // first routed report to claim, and only while the window may still
+          // be establishing the launch session: a pending report NAMING another
+          // session drops it too, so the saved route's health never vouches
+          // for a session whose owner route is unknown (S3 review B1). A report
+          // naming no session yet (a window still booting) keeps it.
+          const pendingSession = payload?.sessionId ?? null
+          const otherSession = pendingSession !== null && pendingSession !== (sessionId ?? null)
+
+          if (probeIdentity !== LAUNCH || otherSession) {
             dropProbe()
           }
         } else if (
@@ -534,7 +547,12 @@ export function waitForSessionWindowFunctionallyReady(
     timer = setTimeout(() => {
       finish({
         ok: false,
-        reason: `timed out after ${timeoutMs}ms waiting for the window to become functionally ready`
+        reason: `timed out after ${timeoutMs}ms waiting for the window to become functionally ready`,
+        // Still fail-closed here; the caller decides. A backend the probe had
+        // confirmed for this window's current identity puts the fault on the
+        // window, which the reopen queue may skip (criterion 2.6).
+        timedOut: true,
+        backendHealthy: healthReady
       })
     }, timeoutMs)
 

@@ -5,7 +5,7 @@ Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their 
 """
 
 import codecs
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import logging
 import os
@@ -79,6 +79,49 @@ WATCH_LIFETIME_MAX_HITS = 8
 WATCH_GLOBAL_MAX_PER_WINDOW = 15
 WATCH_GLOBAL_WINDOW_SECONDS = 10
 WATCH_GLOBAL_COOLDOWN_SECONDS = 30
+
+
+# --- Registry in-memory lock bounds (Track 1 item 1.1) ----------------------
+# ``ProcessRegistry._lock`` used to be acquired with a bare, unbounded
+# ``with self._lock:`` from every status, stop, spawn and teardown path. One
+# wedged holder therefore stalled EVERY caller for as long as it held the lock
+# (measured: a 5 s holder stalled ``list_sessions()`` the full 5 s against a
+# 1 s answer budget). Status queries no longer inherit that stall:
+#
+#   * READ/QUERY paths acquire with ``REGISTRY_LOCK_TIMEOUT_SECONDS`` and, on
+#     timeout, DEGRADE deterministically — they answer from a best-effort
+#     unlocked snapshot (or fail closed where "unknown" must mean "still
+#     busy"). A finish that a query drives only try-acquires. They never mutate
+#     registry state off-lock, so a degrade cannot corrupt it.
+#   * MUTATION paths take the registry lock, a plain ``threading.Lock``, with
+#     ``with self._lock:`` and wait for it as before. Bounding them was
+#     withdrawn: a timeout there turned a long wait into a raise at call sites
+#     that cannot recover (a command launched twice, a completion lost). Their
+#     critical sections are pure in-memory work, and the prune no longer closes
+#     pipes under the lock (item 1.2). ``REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS``
+#     bounds the per-session finish turn (``ProcessSession._finish_lock``).
+#
+# The query budget is deliberately short: the critical sections are pure
+# in-memory dict/set mutation (microseconds), so anything above a few ms
+# already means a pathological holder, and an immediate degraded answer beats
+# an unbounded wait.
+REGISTRY_LOCK_TIMEOUT_SECONDS = 0.25
+REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS = 10.0
+# Retries for an unlocked dict copy (``RuntimeError: dictionary changed size
+# during iteration`` is the only failure mode, and it is transient).
+_UNLOCKED_SNAPSHOT_ATTEMPTS = 8
+
+
+class RegistryLockTimeout(RuntimeError):
+    """A :class:`_BoundedLock` was not acquired inside its budget.
+
+    Raised only by the ``with`` form of a :class:`_BoundedLock`, so a caller never
+    touches the state it guards without holding it. The registry lock itself is a
+    plain ``threading.Lock``: mutation paths wait for it, and query paths acquire
+    it with a timeout and degrade rather than raise (see
+    :data:`REGISTRY_LOCK_TIMEOUT_SECONDS`). The finish paths still handle this
+    exception (``_finish_kill``).
+    """
 
 
 # --- systemd cgroup isolation for gateway-spawned local executors ------------------
@@ -545,6 +588,17 @@ class ProcessSession:
     _watch_consecutive_strikes: int = field(default=0, repr=False)
     _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    # One finisher at a time (``_move_to_finished``). Per session, so a slow receipt write never
+    # holds up another session; bounded, so it never holds up its own finishers without a limit.
+    _finish_lock: "_BoundedLock" = field(
+        default_factory=lambda: _BoundedLock(REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS, "process finish"),
+        repr=False)
+    # Set once a finisher has held that turn. From then on an exited session that is still running
+    # while its turn is free is a finish that failed or was put off: the next status query does it.
+    _finish_started: bool = field(default=False, repr=False)
+    # Set with an outcome that a receipt write already under way may have missed (a kill landing
+    # while the reader writes "exited"); the turn holder rewrites the receipt before letting go.
+    _receipt_stale: bool = field(default=False, repr=False)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
 
@@ -586,10 +640,68 @@ _CHECKPOINT_DEFAULTS = {
 }
 
 
+class _BoundedLock:
+    """A ``threading.Lock`` whose waits are bounded (item 1.1).
+
+    It backs the per-session finish turn (``ProcessSession._finish_lock``): a
+    blocking ``acquire()`` waits at most ``default_timeout`` and then returns
+    False, so a finisher queued behind a slow receipt write gives up instead of
+    waiting forever. ``acquire(timeout=...)`` keeps the stdlib signature. The
+    ``with`` form raises :class:`RegistryLockTimeout` on timeout rather than
+    proceeding unprotected.
+
+    The registry lock (``ProcessRegistry._lock``) is deliberately NOT one of
+    these. A bounded registry lock turned a long wait into a raise at mutation
+    sites that cannot recover (a command launched twice, a completion lost), so
+    it stays a plain ``threading.Lock``; only the query paths bound their wait.
+    """
+
+    __slots__ = ("_lock", "default_timeout", "name")
+
+    def __init__(self, default_timeout: float, name: str = "process_registry"):
+        self._lock = threading.Lock()
+        self.default_timeout = float(default_timeout)
+        self.name = name
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """Stdlib-compatible acquire. A negative/omitted timeout means
+        ``default_timeout`` here, NOT "block forever"."""
+        if not blocking:
+            return self._lock.acquire(False)
+        wait = self.default_timeout if timeout is None or timeout < 0 else float(timeout)
+        if wait <= 0:
+            return self._lock.acquire(False)
+        return self._lock.acquire(True, wait)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        if not self.acquire():
+            raise RegistryLockTimeout(
+                f"{self.name} lock not acquired within {self.default_timeout:.3f}s "
+                "(a holder is wedged); refusing to mutate registry state unprotected")
+        return True
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._lock.release()
+        return False
+
+
 class ProcessRegistry(ProcessCheckpointMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
-    the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
+    the gateway asyncio loop (watchers, reset checks) and the cleanup thread.
+
+    Lock discipline (Track 1 item 1.1) — ``_lock`` is a plain ``threading.Lock``:
+    nothing blocking (disk, pipes, subprocess, network) runs while it is held,
+    and every critical section is pure in-memory mutation. Query paths acquire it
+    with a timeout and degrade to an unlocked snapshot when the budget expires;
+    mutation paths wait for it.
+    """
 
     _SHELL_NOISE_SUBSTRINGS = (
         "no job control in this shell", "cannot set terminal process group",
@@ -599,6 +711,9 @@ class ProcessRegistry(ProcessCheckpointMixin):
         self._running: Dict[str, ProcessSession] = {}
         self._finished: Dict[str, ProcessSession] = {}
         self._lock = threading.Lock()
+        # Degrade accounting for the query paths' bounded waits (observability only).
+        self._lock_degrades: Dict[str, int] = {}
+        self._lock_degrade_logged_at = 0.0
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []
         # Unified queue for all background events (distinguished by "type"); the CLI
@@ -630,6 +745,148 @@ class ProcessRegistry(ProcessCheckpointMixin):
         # a read-only terminal tab without killing the process.
         self.on_output = None
         self.on_close = None
+
+    # ----- Bounded registry reads (item 1.1) -----
+    #
+    # The defect: every status/stop/spawn path did a bare ``with self._lock:``.
+    # One wedged holder (notably the old prune path, which closed child pipes
+    # under the lock — item 1.2) stalled every other caller for as long as it
+    # held on. A 5 s holder cost ``list_sessions()`` the full 5 s.
+    #
+    # The rule now: no QUERY waits on the lock without a bound, and nothing
+    # blocking runs inside a critical section. Queries use ``_read_snapshot`` /
+    # ``_locked_read`` and degrade on timeout; mutations use ``with self._lock:``,
+    # wait for the plain lock as before, and only ever touch in-memory dicts/sets.
+
+    # DEGRADED-READ POLICY (item 1.1). When the query budget expires a caller
+    # answers from an unlocked, possibly-STALE snapshot. Staleness is only
+    # acceptable where a wrong answer is harmless, so every degrading caller is
+    # classified, and the classification is enforced in code, not by convention:
+    #
+    #   FAIL-SAFE (a stale answer could destroy live work => bias to "busy"):
+    #     * ``_any_running`` and its three public gates
+    #       (``has_any_active`` -> scale-to-zero, ``has_active_for_session`` ->
+    #       session prune, ``has_active_processes`` -> sandbox teardown).
+    #       A stale ``False`` would let the gateway suspend / prune / tear down
+    #       a sandbox while background work is live, losing the process. On
+    #       degrade these return TRUE ("something may be running"). They must
+    #       NOT raise: ``gateway/run_shutdown`` wraps the scale-to-zero probe in
+    #       a suppress-and-continue block, so an exception there is read as
+    #       "idle" and is therefore fail-OPEN — exactly the regression we are
+    #       avoiding. The cost of the safe answer is one skipped dormancy /
+    #       prune cycle, which is self-correcting on the next tick.
+    #     * ``snapshot_running_ids`` -> turn-boundary baseline. The baseline is
+    #       an EXCLUSION set, so a stale snapshot MISSING a long-lived session
+    #       makes that session look "started this turn" and get killed by
+    #       ``kill_started_since``. On degrade the baseline is tagged with
+    #       ``_DEGRADED_BASELINE`` and ``kill_started_since`` refuses to kill
+    #       anything, rather than risk killing work that legitimately spans
+    #       turns.
+    #     * ``wait_for_pending_completions`` is implicitly fail-safe: a stale
+    #       snapshot can only make it wait on a session that already finished,
+    #       and the wait is independently bounded.
+    #
+    #   INFORMATIONAL (stale is acceptable; the caller re-queries):
+    #     * ``list_sessions``, ``get``, ``_resolve_prefix``,
+    #       ``unread_completions_owned_by``, ``running_owned_by``, ``kill_all``
+    #       target selection. These
+    #       describe state to an agent/CLI or select explicit targets; a
+    #       momentarily missing row is indistinguishable from a race the caller
+    #       already tolerates, and nothing is destroyed by omission.
+    #
+    # No degrading path mutates registry state off-lock, so a degrade can never
+    # corrupt the registry — it only ever costs accuracy.
+
+    # Sentinel session id injected into a DEGRADED ``snapshot_running_ids``
+    # baseline. Not a real id (no ``proc_`` prefix), so it can never collide.
+    _DEGRADED_BASELINE = "\x00degraded-baseline"
+
+    def _note_lock_degrade(self, where: str) -> None:
+        """Count (and rate-limit a warning about) one degraded query path."""
+        self._lock_degrades[where] = self._lock_degrades.get(where, 0) + 1
+        now = time.monotonic()
+        if now - self._lock_degrade_logged_at >= 30.0:
+            self._lock_degrade_logged_at = now
+            logger.warning(
+                "Registry lock busy beyond its %.3fs query budget; answered %s from an "
+                "unlocked snapshot. Degrade counts: %s",
+                REGISTRY_LOCK_TIMEOUT_SECONDS, where, dict(self._lock_degrades))
+
+    @contextmanager
+    def _locked_read(self, where: str, timeout: Optional[float] = None):
+        """Hold the lock for a pure in-memory READ, or yield ``False`` on timeout.
+
+        Yields True when the lock is held (consistent view) and False when the
+        budget expired (caller must use its own degraded path). Never raises on
+        timeout — a status query must always answer.
+        """
+        budget = REGISTRY_LOCK_TIMEOUT_SECONDS if timeout is None else timeout
+        acquired = self._lock.acquire(True, budget)
+        if not acquired:
+            self._note_lock_degrade(where)
+            try:
+                yield False
+            finally:
+                pass
+            return
+        try:
+            yield True
+        finally:
+            self._lock.release()
+
+    @staticmethod
+    def _copy_store(store: Dict[str, ProcessSession]) -> Dict[str, ProcessSession]:
+        """Best-effort unlocked copy of one session dict.
+
+        Only ``RuntimeError: dictionary changed size during iteration`` can
+        fail here, and it is transient, so retry a bounded number of times and
+        otherwise return an empty dict (a degraded answer, never a wrong one).
+        CPython dict reads are atomic per bytecode, so no partially-constructed
+        session can be observed.
+        """
+        for _ in range(_UNLOCKED_SNAPSHOT_ATTEMPTS):
+            try:
+                return dict(store)
+            except RuntimeError:
+                continue
+        return {}
+
+    def _snapshot_with_degrade(
+        self, where: str, *, running: bool = True, finished: bool = False,
+    ) -> tuple:
+        """``(snapshot, degraded)`` — the snapshot plus whether it is STALE.
+
+        ``degraded=True`` means the lock budget expired and the snapshot was
+        copied without the lock, so it may be missing or carrying outdated
+        sessions. FAIL-SAFE callers (see the degraded-read policy above) MUST
+        branch on this flag; informational callers can ignore it via
+        :meth:`_read_snapshot`.
+        """
+        stores = [s for s, wanted in ((self._running, running), (self._finished, finished)) if wanted]
+        with self._locked_read(where) as held:
+            if held:
+                snapshot: Dict[str, ProcessSession] = {}
+                for store in stores:
+                    snapshot.update(store)
+                return snapshot, False
+        snapshot = {}
+        for store in stores:
+            snapshot.update(self._copy_store(store))
+        return snapshot, True
+
+    def _read_snapshot(self, where: str, *, running: bool = True, finished: bool = False) -> Dict[str, ProcessSession]:
+        """Snapshot of the requested stores, taken under the lock when the budget
+        allows and from an unlocked copy when it does not.
+
+        This is the deterministic degrade for item 1.1: a wedged holder costs a
+        possibly-stale answer, never an unbounded stall and never a mutation
+        performed off-lock.
+
+        For INFORMATIONAL readers only — it discards the staleness flag. A
+        liveness/gate predicate must use :meth:`_snapshot_with_degrade` and bias
+        toward "busy" when ``degraded`` is True.
+        """
+        return self._snapshot_with_degrade(where, running=running, finished=finished)[0]
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -826,8 +1083,19 @@ class ProcessRegistry(ProcessCheckpointMixin):
             expected_start is None or cls._safe_host_start_time(pid) == expected_start)
 
     def _refresh_detached_session(self, session: Optional[ProcessSession]) -> Optional[ProcessSession]:
-        """Update recovered host-PID sessions when the underlying process has exited."""
-        if session is None or session.exited or not session.detached or session.pid_scope != "host":
+        """Update recovered host-PID sessions when the underlying process has exited.
+
+        Every status query passes through here, so this is also where a finish that failed is
+        completed. An exited session that a finisher started on and that is still running either
+        has that finisher at work, and this query skips it without waiting, or has nobody left
+        to finish it, and this query does (``_move_to_finished(blocking=False)``)."""
+        if session is None:
+            return session
+        if session.exited:
+            if session._finish_started and self._running.get(session.id) is session:
+                self._move_to_finished(session, blocking=False)
+            return session
+        if not session.detached or session.pid_scope != "host":
             return session
         # A recycled PID (alive but not ours) counts as "our process exited" so a
         # later kill() can never tree-kill the stranger.
@@ -838,7 +1106,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
                 return session
             # No waitable handle survives recovery, so the real exit code is unknown.
             session.exited, session.exit_code = True, None
-        self._move_to_finished(session)
+        self._move_to_finished(session, blocking=False)
         return session
 
     @staticmethod
@@ -1508,29 +1776,62 @@ class ProcessRegistry(ProcessCheckpointMixin):
         session.mark_exited(exit_code)
         self._move_to_finished(session)
 
-    def _move_to_finished(self, session: ProcessSession) -> bool:
+    def _move_to_finished(self, session: ProcessSession, *, blocking: bool = True) -> bool:
         """Move a session from running to finished.
         Idempotent: kill_process() and the reader thread can both call this; only
         the FIRST move enqueues the completion notification, so no duplicates.
-        Returns True when this call is the one that persisted the session."""
-        with self._lock:
-            was_running = session.id in self._running
+        Returns True when this call is the one that persisted the session.
+
+        Lock discipline (item 1.1): the durable receipt write is disk I/O, so it
+        stays off the registry lock. ``session._finish_lock`` keeps what that lock
+        used to guarantee, for this session only: one finisher at a time from
+        claim to commit, so nobody publishes completion or writes a receipt while
+        another write is still in flight. A finish that fails gives up its turn
+        with the session still running, and the next status query completes it
+        (``_refresh_detached_session``). Giving the turn up first rewrites a
+        receipt that a kill made stale meanwhile (``_end_finish_turn``).
+
+        Waiting for that turn is bounded, and ``blocking=False`` (status queries)
+        waits for nothing: not for the turn, not for the registry lock. A finisher
+        that does not get the turn returns False: the one at work owns the whole
+        completion (receipt, notification, event). A query that finds the registry
+        lock taken returns False too, and leaves the finish to the next query.
+        """
+        if not session._finish_lock.acquire(blocking):
+            return False
+        session._finish_started = True
+        try:
+            with self._finish_section(blocking) as held:
+                was_running = held and session.id in self._running
+                if was_running:
+                    session.exited_at = time.time()
             if was_running:
-                session.exited_at = time.time()
                 # Keep the session tracked until its result is durable. A finite
                 # parent must not observe completion and exit during this write.
+                # It snapshots the outcome as it stands; a kill landing after that
+                # marks the receipt stale again.
+                session._receipt_stale = False
                 save_completed_result(session)
-                self._running.pop(session.id)
-            self._finished[session.id] = session
+            if held:
+                with self._finish_section(blocking) as held:
+                    if held:
+                        if was_running:
+                            self._running.pop(session.id, None)
+                        self._finished[session.id] = session
+        finally:
+            self._end_finish_turn(session)
+        if not held:
+            return False
         # Release the retained Popen/PTY handles now: otherwise every
         # finished-but-unpruned session keeps its stdout pipe (or PTY master)
         # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
         # churn can exhaust the gateway's FD limit. On the reader-thread path
-        # the pipe is already at EOF; on the kill/reconcile paths the reader
-        # may still be draining — its next read raises on the closed stream
-        # and the loop exits, dropping at most the unread tail of a process
-        # that was just killed. poll()/wait()/read_log() serve from the
+        # the pipe is already at EOF and closes inline; on the kill/reconcile
+        # paths a reader that may still be parked in a read keeps the handles
+        # and closes them itself when it finishes (see
+        # ``_release_finished_handles``). poll()/wait()/read_log() serve from the
         # buffered ``output_buffer``, never from the pipe.
+        # Deliberately OUTSIDE the lock, and non-wedging (item 1.2).
         self._release_finished_handles(session)
         self._write_checkpoint()
         if was_running and session.notify_on_complete:
@@ -1554,6 +1855,37 @@ class ProcessRegistry(ProcessCheckpointMixin):
         session._completion_event.set()
         return was_running
 
+    @contextmanager
+    def _finish_section(self, blocking: bool):
+        """The registry lock around one finish critical section (claim or commit). A blocking
+        finisher waits for the lock; a status query takes it only when it is free, and otherwise
+        yields False."""
+        if blocking:
+            with self._lock:
+                yield True
+        elif self._lock.acquire(False):
+            try:
+                yield True
+            finally:
+                self._lock.release()
+        else:
+            yield False
+
+    def _end_finish_turn(self, session: ProcessSession) -> None:
+        """Give up ``session._finish_lock``, first rewriting a receipt that went stale while the
+        turn was held (a kill that landed after the write snapshotted the outcome). Checked again
+        once released, so a kill landing at that very moment is still written: by the next
+        holder, or here when nobody else has taken the turn."""
+        while True:
+            try:
+                if session._receipt_stale:
+                    session._receipt_stale = False
+                    save_completed_result(session)
+            finally:
+                session._finish_lock.release()
+            if not session._receipt_stale or not session._finish_lock.acquire(False):
+                return
+
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
         return {
@@ -1570,19 +1902,60 @@ class ProcessRegistry(ProcessCheckpointMixin):
         the reader loop / kill path. Closing a Popen's stream objects does not
         kill anything — the child has already exited — it only releases the
         parent's pipe FDs, which is exactly the retained-resource leak.
+
+        NON-WEDGING (item 1.2). ``TextIOWrapper.close()`` flushes and then takes
+        the underlying ``BufferedReader``'s internal lock. A reader thread parked
+        inside ``read1()`` — which is exactly what a grandchild holding the
+        capture pipe's write end causes — owns that lock, so the close blocks for
+        as long as the grandchild lives. Measured: a prune on that shape wedged
+        24.61 s, and because the old prune ran under the registry lock it wedged
+        every unrelated status query with it.
+
+        The rule applied here: a close is only performed INLINE when no reader
+        can be mid-read on the stream. When another reader thread is still alive
+        the close is left to that reader and this method returns at once, without
+        starting a thread, so finish, query and prune paths stay bounded and
+        cannot fail on thread exhaustion. The reader closes the handles itself:
+        its exit always runs ``_finish_reader`` -> ``_finish_exited`` ->
+        ``_move_to_finished``, where it is the current thread and closes inline.
+        If that finish cannot close them (a failed ``wait()``, or another
+        finisher holding the turn), a later prune closes them inline once the
+        reader is gone. Until then the only cost is a retained FD, held until
+        the reader finishes or, in those corner cases, until that prune.
         """
+        reader = session._reader_thread
+        # The reader thread itself calls this on the normal completion path
+        # (``_finish_reader`` -> ``_finish_exited`` -> ``_move_to_finished``).
+        # It is demonstrably NOT parked inside ``read1()`` at that moment — it
+        # is executing this line — so closing inline is safe and correct.
+        # Without this check every ordinary completion would leave its own close
+        # undone until a later prune, losing the inline-close guarantee that FDs
+        # are released by the time the session is finished.
+        reader_may_block = (
+            reader is not None and reader.is_alive() and reader is not threading.current_thread())
+        closers = []
         proc = session.process
         if proc is not None:
             for stream in (proc.stdout, proc.stderr, proc.stdin):
-                if stream is not None:
-                    with suppress(OSError, ValueError):  # a stdin flush can hit EPIPE
-                        stream.close()
+                if stream is not None and not getattr(stream, "closed", False):
+                    closers.append(stream.close)
         if session._pty is not None:
             # ptyprocess/pywinpty close() is idempotent (``closed`` flag) and
             # closes the master fd exactly once; it raises only if the child
             # ignores SIGKILL, which we don't want to surface on the finish path.
-            with suppress(Exception):
-                session._pty.close()
+            closers.append(session._pty.close)
+        if not closers:
+            return
+        if reader_may_block:
+            # Another reader may be parked inside ``read1()`` holding the buffer
+            # lock, so closing here could block for as long as the pipe's writer
+            # lives. Leave the close to that reader (see the docstring); start
+            # nothing.
+            return
+        # Nobody can be holding the buffer lock: closing inline cannot block.
+        for close in closers:
+            with suppress(Exception):  # a stdin flush can hit EPIPE
+                close()
 
     # ----- Query Methods -----
 
@@ -1595,8 +1968,8 @@ class ProcessRegistry(ProcessCheckpointMixin):
         this session: still running AND, with ``watch_patterns``, none matched yet (a
         long-lived watcher unblocks on its trigger, not on exit). Unknown/exited/
         already-fired sessions return False so a stale barrier can never wedge the loop."""
-        with self._lock:
-            session = (self._running.get(session_id) or self._finished.get(session_id)) if session_id else None
+        snapshot = self._read_snapshot("is_session_waiting", running=True, finished=True)
+        session = snapshot.get(session_id) if session_id else None
         if session is None:
             return False
         with suppress(Exception):
@@ -1626,14 +1999,15 @@ class ProcessRegistry(ProcessCheckpointMixin):
         if timeout is None:
             timeout = self._oneshot_completion_wait_seconds()
         result: dict = {"waited": [], "completed": [], "timed_out": []}
-        with self._lock:
-            # `_finished` too: `_move_to_finished` pops a session from `_running` and enqueues its completion
-            # only after releasing handles and writing the checkpoint. A parent whose turn ends inside that
-            # window would otherwise see nothing pending, drain nothing and exit without the follow-up turn.
-            pending = [
-                s for store in (self._running, self._finished) for s in store.values()
-                if s.notify_on_complete and not s._completion_event.is_set() and (task_id is None or s.task_id == task_id)
-            ]
+        # Bounded (item 1.1): `_finished` too — `_move_to_finished` pops a session from `_running` and
+        # enqueues its completion only after releasing handles and writing the checkpoint. A parent whose
+        # turn ends inside that window would otherwise see nothing pending, drain nothing and exit without
+        # the follow-up turn.
+        pending = [
+            s for s in self._read_snapshot(
+                "wait_for_pending_completions", running=True, finished=True).values()
+            if s.notify_on_complete and not s._completion_event.is_set() and (task_id is None or s.task_id == task_id)
+        ]
         if not pending or timeout <= 0:
             return result
         result["waited"] = [s.id for s in pending]
@@ -1785,11 +2159,19 @@ class ProcessRegistry(ProcessCheckpointMixin):
 
     def get(self, session_id: str) -> Optional[ProcessSession]:
         """Session by full ID or unique prefix (``proc_4dae`` / bare ``4dae``, like git
-        short hashes); ambiguous or too-short prefixes resolve to None, never a guess."""
+        short hashes); ambiguous or too-short prefixes resolve to None, never a guess.
+
+        Bounded (item 1.1): the registry read degrades to a snapshot lookup, and
+        the retained-receipt disk read stays outside the lock.
+        """
         if not isinstance(session_id, str) or not session_id:
             return None
-        with self._lock:
-            session = self._running.get(session_id) or self._finished.get(session_id)
+        with self._locked_read("get") as held:
+            if held:
+                session = self._running.get(session_id) or self._finished.get(session_id)
+            else:
+                session = (self._copy_store(self._running).get(session_id)
+                           or self._copy_store(self._finished).get(session_id))
         if session is None:
             session = load_completed_results(session_id).get(session_id)
         return self._refresh_detached_session(session if session is not None else self._resolve_prefix(session_id))
@@ -1804,12 +2186,12 @@ class ProcessRegistry(ProcessCheckpointMixin):
             query = f"proc_{query}"
         if len(query) - len("proc_") < self._MIN_PREFIX_CHARS:
             return None
+        # Disk read first, deliberately outside the lock (item 1.1).
         matches = load_completed_results(query)
-        with self._lock:
-            matches.update({
-                sid: s for store in (self._running, self._finished)
-                for sid, s in store.items() if sid.startswith(query)
-            })
+        for sid, s in self._read_snapshot(
+                "_resolve_prefix", running=True, finished=True).items():
+            if sid.startswith(query):
+                matches[sid] = s
         return next(iter(matches.values())) if len(matches) == 1 else None
 
     def _reconcile_local_exit(self, session: "ProcessSession") -> None:
@@ -1861,7 +2243,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
             "Reconciled session %s: direct child exited with code %s but reader "
             "was still blocked (orphaned pipe). Flipped to exited.",
             session.id, rc)
-        self._move_to_finished(session)
+        self._move_to_finished(session, blocking=False)
 
     @staticmethod
     def _status_head(session: ProcessSession) -> dict:
@@ -2060,24 +2442,53 @@ class ProcessRegistry(ProcessCheckpointMixin):
             # closes the delayed-notification race without losing the transcript.
             with session._lock:
                 output = _completion_output(session)
-                if consume_output:
+                consumed_here = consume_output and session_id not in self._completion_consumed
+                if consumed_here:
                     self._completion_consumed.add(session_id)
                 session.exited = True
                 session.exit_code = -15  # SIGTERM
                 session.completion_reason = "killed"
                 session.termination_source = source
-            # The reader thread can finalise the session while the signal path
-            # blocks in the SIGKILL grace window: its ``save_completed_result``
-            # then persists this kill as a plain ``exited``. Re-write the receipt
-            # so the durable record matches what the caller was told.
-            if not self._move_to_finished(session):
-                save_completed_result(session)
+                # The reader thread can finalise the session while the signal path
+                # blocks in the SIGKILL grace window, and its receipt write then
+                # persists this kill as a plain ``exited``: whoever holds the finish
+                # turn rewrites a stale receipt before letting go.
+                session._receipt_stale = True
+            incomplete = self._finish_kill(session)
+            if incomplete:
+                # Neither "killed" nor the output reaches the caller, so the completion
+                # stays unconsumed and its notification is still delivered.
+                if consumed_here:
+                    self._completion_consumed.discard(session_id)
+                logger.warning("Kill of %s signalled but not completed: %s", session.id, incomplete)
+                return {"status": "error", "error": f"Kill not completed: {incomplete}", "session_id": session.id}
             self._write_checkpoint()
             return {
                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
                 "termination_source": session.termination_source, **output}
         except Exception as e:
             return {"status": "error", "error": str(e)}
+
+    def _finish_kill(self, session: ProcessSession) -> str:
+        """Finish a session this kill has just marked killed. Returns why the kill is not
+        complete yet, or "" when it is.
+
+        The kill marked the receipt stale along with its outcome, and the finish turn rewrites
+        a stale receipt before it is given up. So a reader that finalised the session mid-signal
+        never leaves "exited" behind, and a turn this kill cannot get within its budget is no
+        reason to write unprotected: the finisher holding it writes the kill when it lets go.
+        A :class:`RegistryLockTimeout` from the finish (only a bounded lock raises one; the registry
+        lock is plain and waits) leaves the session exited but running, for the next status query
+        to finish.
+        """
+        try:
+            if self._move_to_finished(session) or not session._receipt_stale:
+                return ""
+        except RegistryLockTimeout as exc:
+            return str(exc)
+        return (f"the finish turn of {session.id} is held by another finisher beyond "
+                f"{session._finish_lock.default_timeout:.3f}s; it writes this kill into the receipt "
+                "when it lets go")
 
     def _signal_kill(self, session: ProcessSession, session_id: str, consume_output: bool) -> Optional[dict]:
         """Deliver the kill via PTY, local Popen tree, sandbox exec or recovered host
@@ -2225,10 +2636,13 @@ class ProcessRegistry(ProcessCheckpointMixin):
         """
         # Only an explicit tool query reads historical receipts. Status bars and
         # gateway liveness scans call this frequently and need the live registry.
+        # NOTE (item 1.1): ``load_completed_results`` does disk I/O and MUST stay
+        # outside the lock — it is the shape of blocking work that made a wedged
+        # holder stall every other caller.
         sessions = load_completed_results() if include_retained else {}
-        with self._lock:
-            sessions.update(self._finished)
-            sessions.update(self._running)
+        # Bounded: a wedged holder degrades this to an unlocked snapshot instead
+        # of stalling the status query for the holder's whole lifetime.
+        sessions.update(self._read_snapshot("list_sessions", running=True, finished=True))
         all_sessions = [self._refresh_detached_session(s) for s in sessions.values()]
         if task_id or session_key:
             all_sessions = [
@@ -2273,30 +2687,70 @@ class ProcessRegistry(ProcessCheckpointMixin):
 
     def _any_running(self, predicate) -> bool:
         """True if any still-running session satisfies *predicate*, after refreshing
-        detached sessions so a finished-but-unreaped process reads as inactive."""
-        with self._lock:
-            sessions = list(self._running.values())
-        for session in sessions:
-            self._refresh_detached_session(session)
-        with self._lock:
-            return any(not s.exited and predicate(s) for s in self._running.values())
+        detached sessions so a finished-but-unreaped process reads as inactive.
+
+        Bounded (item 1.1): both passes take a snapshot rather than holding the
+        lock. ``_refresh_detached_session`` probes the OS for liveness — blocking
+        work that must never run inside the critical section.
+
+        FAIL-SAFE DEGRADE. This is the liveness gate behind scale-to-zero
+        (``has_any_active``), session pruning (``has_active_for_session``) and
+        sandbox teardown (``has_active_processes``). A stale ``False`` would let
+        the caller suspend/prune/tear down while background work is live and
+        LOSE that work, so when either snapshot is degraded we answer True
+        ("something may still be running") instead of reporting a snapshot we
+        know could be missing rows, and a refresh that fails answers True too.
+        This gate does not raise: ``gateway/run_shutdown`` suppresses exceptions
+        from this probe and continues, which would read as "idle" — fail-open,
+        the exact regression being avoided. The cost of a safe True is one
+        skipped dormancy/prune cycle; the next tick re-checks.
+        """
+        sessions_map, degraded_pre = self._snapshot_with_degrade("_any_running.pre")
+        if degraded_pre:
+            logger.warning(
+                "Registry lock busy beyond its %.3fs budget during a liveness check; "
+                "answering 'active' (fail-safe) so no caller tears down live background work.",
+                REGISTRY_LOCK_TIMEOUT_SECONDS)
+            return True
+        for session in list(sessions_map.values()):
+            try:
+                self._refresh_detached_session(session)
+            except Exception as exc:  # the gate answers "active"; it must never raise
+                logger.warning(
+                    "Liveness refresh of %s failed (%s); answering 'active' (fail-safe) so no "
+                    "caller tears down live background work.", session.id, exc)
+                return True
+        post, degraded_post = self._snapshot_with_degrade("_any_running.post")
+        if degraded_post:
+            logger.warning(
+                "Registry lock busy beyond its %.3fs budget during a liveness re-check; "
+                "answering 'active' (fail-safe).", REGISTRY_LOCK_TIMEOUT_SECONDS)
+            return True
+        return any(not s.exited and predicate(s) for s in post.values())
 
     def has_active_processes(self, task_id: str) -> bool:
         """Whether any process for ``task_id`` is still running."""
         return self._any_running(lambda s: s.task_id == task_id)
 
     def running_owned_by(self, owner_task_id: str) -> List[ProcessSession]:
-        """Running processes whose RAW spawning owner is ``owner_task_id``."""
-        with self._lock:
-            return [s for s in self._running.values() if s.owner_task_id == owner_task_id and not s.exited]
+        """Running processes whose RAW spawning owner is ``owner_task_id``.
+
+        Bounded (item 1.1): answers from a snapshot, so a wedged holder cannot
+        stall an owner's teardown accounting.
+        """
+        return [
+            s for s in self._read_snapshot("running_owned_by").values()
+            if s.owner_task_id == owner_task_id and not s.exited]
 
     def unread_completions_owned_by(self, owner_task_id: str) -> List[ProcessSession]:
         """Exited ``notify_on_complete`` processes of ``owner_task_id`` whose result nobody read (no wait/log/poll).
         A child's completion notice is suppressed in the parent, so an unread exit is otherwise lost silently."""
-        with self._lock:
-            return [s for s in self._finished.values()
-                    if s.owner_task_id == owner_task_id and s.notify_on_complete
-                    and s.id not in self._completion_consumed and s.id not in self._poll_observed]
+        finished = self._read_snapshot(
+            "unread_completions_owned_by", running=False, finished=True)
+        consumed, observed = self._completion_consumed, self._poll_observed
+        return [s for s in finished.values()
+                if s.owner_task_id == owner_task_id and s.notify_on_complete
+                and s.id not in consumed and s.id not in observed]
 
     def transfer_ownership(self, session_id: str, *, from_owner: str, to_owner: str, to_task_id: str,
                            to_session_key: str, note: str = "") -> Optional[ProcessSession]:
@@ -2332,25 +2786,59 @@ class ProcessRegistry(ProcessCheckpointMixin):
     def snapshot_running_ids(self, task_id: str) -> frozenset[str]:
         """Running IDs owned by ``task_id`` — a turn-boundary marker: on timeout
         only processes absent from the starting snapshot belong to the abandoned
-        turn; older ones intentionally span turns and must survive."""
-        with self._lock:
-            return frozenset(s.id for s in self._running.values() if s.task_id == task_id and not s.exited)
+        turn; older ones intentionally span turns and must survive.
+
+        Bounded (item 1.1), FAIL-SAFE DEGRADE. The baseline is an EXCLUSION set,
+        so a STALE snapshot that is MISSING a long-lived session makes that
+        session look like it started this turn and ``kill_started_since`` would
+        kill work that legitimately spans turns. A degraded baseline is
+        therefore tagged with :data:`_DEGRADED_BASELINE` and
+        ``kill_started_since`` refuses to kill anything when it sees the tag.
+        (A stale-but-LARGER baseline is harmless — it only spares a process.)
+        """
+        running, degraded = self._snapshot_with_degrade("snapshot_running_ids")
+        ids = {s.id for s in running.values() if s.task_id == task_id and not s.exited}
+        if degraded:
+            logger.warning(
+                "Registry lock busy beyond its %.3fs budget while taking a turn-boundary "
+                "baseline; marking it degraded so turn-timeout cleanup will not kill "
+                "processes it cannot prove belong to this turn.", REGISTRY_LOCK_TIMEOUT_SECONDS)
+            ids.add(self._DEGRADED_BASELINE)
+        return frozenset(ids)
 
     def kill_started_since(self, task_id: str, baseline_ids, *, source: str) -> int:
         """Kill ``task_id`` processes created after ``baseline_ids``. Output is
         consumed so an abandoned turn can't enqueue a follow-up reviving work the
-        timeout deliberately stopped."""
-        return self.kill_all(task_id, exclude_ids=frozenset(baseline_ids or ()), source=source, consume_output=True)
+        timeout deliberately stopped.
+
+        FAIL-SAFE (item 1.1): a baseline carrying :data:`_DEGRADED_BASELINE` was
+        taken from a stale snapshot and may be missing sessions that predate the
+        turn, so killing "everything not in it" could destroy work that
+        deliberately spans turns. In that case kill nothing and say so — the
+        processes remain visible and killable explicitly.
+        """
+        baseline = frozenset(baseline_ids or ())
+        if self._DEGRADED_BASELINE in baseline:
+            logger.warning(
+                "Skipping turn-timeout cleanup for %s (source=%s): the turn-boundary baseline "
+                "was taken from a degraded registry snapshot, so processes spanning turns "
+                "cannot be distinguished from this turn's. Nothing was killed.", task_id, source)
+            return 0
+        return self.kill_all(task_id, exclude_ids=baseline, source=source, consume_output=True)
 
     def kill_all(
         self, task_id: Optional[str] = None, *, exclude_ids: frozenset = frozenset(),
         source: str = "kill_all", consume_output: bool = False) -> int:
-        """Kill all running processes, optionally filtered by task_id. Returns count killed."""
-        with self._lock:
-            targets = [
-                s for s in self._running.values()
-                if (task_id is None or s.task_id == task_id) and s.id not in exclude_ids and not s.exited
-            ]
+        """Kill all running processes, optionally filtered by task_id. Returns count killed.
+
+        Bounded (item 1.1): the target list comes from a snapshot and every kill
+        happens OUTSIDE the lock — ``kill_process`` signals processes and waits
+        on grace windows, which must never run in a critical section.
+        """
+        targets = [
+            s for s in self._read_snapshot("kill_all").values()
+            if (task_id is None or s.task_id == task_id) and s.id not in exclude_ids and not s.exited
+        ]
         return sum(
             self.kill_process(s.id, source=source, consume_output=consume_output).get("status")
             in {"killed", "already_exited"}
@@ -2360,7 +2848,24 @@ class ProcessRegistry(ProcessCheckpointMixin):
 
     def _prune_if_needed(self):
         """Drop expired finished sessions, then the oldest survivor while over
-        MAX_PROCESSES. Must hold _lock."""
+        MAX_PROCESSES. Must hold _lock.
+
+        NON-WEDGING (item 1.2). This used to call ``_release_finished_handles``
+        inline, under ``_lock``, and that method closed the Popen pipes
+        synchronously. A dropped session whose grandchild still held the capture
+        pipe's write end parked the close inside the reader's buffer lock, so an
+        unrelated new spawn's prune wedged ~24.6 s AND held the registry lock
+        for the whole wedge, stalling every status query behind it (the 1.1
+        symptom with a 1.2 cause).
+
+        The fix is in ``_release_finished_handles``, which is now bounded and
+        starts no thread: it closes inline only when no reader thread can be
+        mid-read, and otherwise leaves the close to that reader and returns at
+        once. This loop therefore stays a pure in-memory critical section with a
+        bounded, non-blocking release per dropped session. Callers hold
+        ``_lock``, so nothing here may acquire it, wait on anything or start a
+        thread.
+        """
         now = time.time()
         expired = [sid for sid, s in self._finished.items() if (now - s.started_at) > FINISHED_TTL_SECONDS]
         over_cap = len(self._running) + len(self._finished) - len(expired) >= MAX_PROCESSES
@@ -2372,8 +2877,10 @@ class ProcessRegistry(ProcessCheckpointMixin):
             # Popen/PTY handles — but any session inserted into _finished
             # directly (defensive paths, historical checkpoints) would
             # otherwise carry its OS handles to the grave unreleased. The
-            # release is idempotent, so double-closing is safe.
-            self._release_finished_handles(self._finished[sid])
+            # release is idempotent, so double-closing is safe, and it is
+            # bounded (never a synchronous close behind a parked reader).
+            with suppress(Exception):
+                self._release_finished_handles(self._finished[sid])
             del self._finished[sid]
         # Belt-and-suspenders against module-lifetime growth: forget consumed /
         # poll-observed marks for any session no longer tracked at all.

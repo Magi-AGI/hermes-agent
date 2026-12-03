@@ -73,6 +73,13 @@ import { canImportHermesCli, PROBE_TIMEOUT_MS, shouldTrustHermesOverride, verify
 import { waitForDashboardPortAnnouncement } from './backend-ready'
 import { recycleOwnedBackend } from './backend-recycle'
 import { isPidAliveWindows, waitForBackendRelease } from './backend-release-gate'
+import {
+  type BackendRestartResult,
+  type BackendRestartUi,
+  createBackendRestartControl,
+  type RestartTarget
+} from './backend-restart-control'
+import { readBackendRestartRecord, readRecordText } from './backend-restart-record'
 import { createBackendServeSupportResolver } from './backend-serve-support'
 import {
   isHostKeyChangedBootFailure,
@@ -265,6 +272,7 @@ import {
   type SpawnReservation
 } from './host-backend-attach'
 import { assertNoSecondLocalBackend, assertNotPassiveSpawn } from './host-backend-singleton'
+import { createHostCommitPressureMonitor, monotonicNow, readHostCommitViaPowerShell } from './host-commit-pressure'
 import { requestHudClose } from './hud-close'
 import { cursorPointInWindow } from './hud-cursor'
 import { startHudGameOverlayWatch } from './hud-game-overlay'
@@ -408,7 +416,14 @@ import { missingRendererAssets } from './renderer-bundle'
 import { planLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
-import { createReopenQueue, type ReopenStep } from './reopen-queue'
+import {
+  createReopenCursorStore,
+  createRestartReopenCursor,
+  resumeFromCursor,
+  resumeHaltedQueue,
+  settleLaunchReopenStatus
+} from './reopen-cursor'
+import { createReopenQueue, failedReopenStep, type ReopenHalt, reopenHaltedPayload, type ReopenStep } from './reopen-queue'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import {
   classifyStoredSecret,
@@ -762,6 +777,31 @@ if (IS_WINDOWS) {
 
 ipcMain.handle('hermes:get-remote-display-reason', () => REMOTE_DISPLAY_REASON)
 
+// S5 (HERMES-HANDOFF-2026-11-23 §S5): main reads the Windows system commit charge itself, so the warning keeps
+// working while the backend is stalled. Read-only: one hidden PowerShell read per poll; nothing is restarted or
+// opened, and the only process ever ended is that reader (timeout, quit). Off Windows it never runs.
+const hostCommitPressure = createHostCommitPressureMonitor({
+  supported: process.platform === 'win32',
+  read: signal => readHostCommitViaPowerShell({ execFile, signal }),
+  now: monotonicNow,
+  setTimer: (callback, ms) => setTimeout(callback, ms),
+  clearTimer: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  publish: state => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      // One closing window must not cost the others their update.
+      try {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('hermes:host-commit-pressure', state)
+        }
+      } catch {
+        // The window went away mid-send; the next read publishes again.
+      }
+    }
+  }
+})
+
+ipcMain.handle('hermes:host-commit-pressure:get', () => hostCommitPressure.state())
+
 // Keep the renderer's PROCESS priority normal while its windows are hidden —
 // a deprioritized renderer streams a live answer visibly slower once the
 // window is minimized. This switch only affects scheduling priority; it does
@@ -981,6 +1021,9 @@ const DESKTOP_BACKEND_OWNERSHIP_PATH = path.join(app.getPath('userData'), 'backe
 // session windows" action (never automatically on launch). Sibling file to
 // window-state.json, same writeFileAtomic + debounce idiom.
 const SESSION_WINDOWS_STATE_PATH = path.join(app.getPath('userData'), 'session-windows-state.json')
+// S3: which saved windows a reopen has not yet verified (reopen-cursor.ts).
+// Window ids only; the saved layout above stays the source of each window.
+const SESSION_WINDOWS_REOPEN_CURSOR_PATH = path.join(app.getPath('userData'), 'session-windows-reopen-cursor.json')
 const DESKTOP_MANAGED_SSH_RECOVERY_PATH = path.join(app.getPath('userData'), 'managed-ssh-update-recovery.json')
 // active-profile.json records which Hermes profile the desktop launches its
 // local backend as. When set, startHermes() passes `hermes --profile <name>
@@ -3271,6 +3314,30 @@ function persistSessionWindowsState() {
   savedWindowLayout.persist()
 }
 
+// S3: the durable reopen cursor (reopen-cursor.ts). Written by the reopen
+// queue's progress reports; read only by an explicit "Retry remaining windows".
+const reopenCursor = createReopenCursorStore(
+  {
+    read: () => {
+      try {
+        return fs.readFileSync(SESSION_WINDOWS_REOPEN_CURSOR_PATH, 'utf8')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return null
+        }
+
+        throw err
+      }
+    },
+    write: text => {
+      fs.mkdirSync(path.dirname(SESSION_WINDOWS_REOPEN_CURSOR_PATH), { recursive: true })
+      writeFileAtomic(SESSION_WINDOWS_REOPEN_CURSOR_PATH, text)
+    },
+    remove: () => fs.rmSync(SESSION_WINDOWS_REOPEN_CURSOR_PATH, { force: true })
+  },
+  rememberLog
+)
+
 // "Close and Forget This Window" (Window menu, CommandOrControl+Alt+W): the ONLY
 // way a saved window entry is removed. Removes the entry (refused, and kept
 // pending, while the state file is unreadable) and then closes the window.
@@ -3283,8 +3350,10 @@ function forgetAndCloseWindow(win: BrowserWindow | null | undefined) {
 
   forgottenWindows.add(win)
   savedWindowLayout.forget(windowId)
-  // An active or halted reopen queue may still hold this window's entry.
+  // An active or halted reopen queue may still hold this window's entry, and so
+  // may the saved reopen cursor of an earlier run.
   reopenQueue.forget(windowId)
+  reopenCursor.forget(windowId)
   win.close()
 }
 
@@ -7524,6 +7593,15 @@ function buildApplicationMenu() {
       click: () =>
         void reopenSessionWindows().catch(err =>
           rememberLog(`[session-windows] reopen failed: ${err?.message || err}`)
+        )
+    },
+    // Q7: asks first, then stops and restarts the backend and reopens the saved windows (backend-restart-control.ts).
+    // macOS only, like this whole menu (application-menu-startup.ts): elsewhere the command palette row is the way in.
+    {
+      label: 'Restart Backend…',
+      click: (_item, focused) =>
+        void requestBackendRestart(focused as BrowserWindow | undefined).catch(err =>
+          rememberLog(`[backend-restart] request failed: ${err?.message || err}`)
         )
     }
   ]
@@ -14332,13 +14410,11 @@ async function probeWindowRouteHealth(target: ReopenProbeTarget, signal: AbortSi
   await waitForHermes(connection.baseUrl, connection.token, signal, connection.authMode, connection.headers)
 }
 
-function notifyReopenHalted(payload: {
-  restoredCount: number
-  totalCount: number
-  profile: string | null
-  reason?: string
-}) {
-  mainWindow?.webContents?.send('hermes:window:reopen-halted', payload)
+// Typed as the queue's own halt (S3 review B4), `kind` included, and sent as
+// reopenHaltedPayload, whose every key is required: rebuilding or sanitizing
+// the payload cannot drop `kind` (the 'persist' / 'skipped' copy) silently.
+function notifyReopenHalted(halt: ReopenHalt) {
+  mainWindow?.webContents?.send('hermes:window:reopen-halted', reopenHaltedPayload(halt))
 }
 
 // ONE queue for both "Reopen Saved Session Windows" and "Retry remaining
@@ -14350,17 +14426,54 @@ const reopenQueue = createReopenQueue<any>({
   runEntry: runReopenEntry,
   onHalt: notifyReopenHalted,
   isForgotten: windowId => savedWindowLayout.isForgotten(windowId),
-  settle: () => new Promise(resolve => setTimeout(resolve, REOPEN_WINDOW_SETTLE_MS))
+  settle: () => new Promise(resolve => setTimeout(resolve, REOPEN_WINDOW_SETTLE_MS)),
+  onProgress: windowIds => reopenCursor.track(windowIds)
 })
 
+// R-H2-3: while Restart Backend reopens the saved windows itself (restartReopenCursor.isRunning, from reading them
+// until its result is shown), a Reopen or a Retry is turned away with this reason instead of running a second loop.
+const RESTART_REOPENING =
+  'A backend restart is under way, and it reopens the saved windows itself. Try again once it has finished.'
+
 function reopenSessionWindows(): Promise<void> {
+  // The Window menu logs the reason; the IPC handler below answers with it before calling here.
+  if (restartReopenCursor.isRunning) {
+    return Promise.reject(new Error(RESTART_REOPENING))
+  }
+
+  // A fresh Reopen starts a new cursor; one merged into a running queue keeps
+  // that run's count.
+  if (!reopenQueue.isActive) {
+    reopenCursor.begin(0)
+  }
+
   return reopenQueue.reopen(readSessionWindowsState())
 }
 
 // Continues a queue a previous Reopen halted partway through (see
-// notifyReopenHalted). A no-op if there's nothing pending.
-function resumeReopenSessionWindows(): Promise<{ ok: boolean; error?: string }> {
-  return reopenQueue.resume()
+// notifyReopenHalted). With no live queue, as after a relaunch, it resumes from
+// the saved reopen cursor instead: resolved against the current saved layout,
+// and failing closed with a reason the renderer shows. Both paths share one
+// bound, counted on disk before anything opens.
+function resumeReopenSessionWindows(): Promise<{ ok: boolean; error?: string; reason?: string; max?: number }> {
+  // Turned away before the cursor is touched, so no retry is used up.
+  if (restartReopenCursor.isRunning) {
+    rememberLog(`[session-windows] retry refused: ${RESTART_REOPENING}`)
+
+    return Promise.resolve({ ok: false, error: RESTART_REOPENING })
+  }
+
+  if (reopenQueue.isActive || reopenQueue.haltedIds.length > 0) {
+    return resumeHaltedQueue({ store: reopenCursor, queue: reopenQueue })
+  }
+
+  return resumeFromCursor<any>({
+    store: reopenCursor,
+    loadSaved: () => loadSessionWindowsState(),
+    isForgotten: windowId => savedWindowLayout.isForgotten(windowId),
+    reopen: entries => reopenQueue.reopen(entries),
+    log: rememberLog
+  })
 }
 
 async function runReopenEntry(entry: any): Promise<ReopenStep> {
@@ -14442,7 +14555,17 @@ async function runReopenEntry(entry: any): Promise<ReopenStep> {
   )
 
   if (!result.ok) {
-    rememberLog(`[session-windows] reopen halted at ${entry.windowId} (profile "${expectedProfile}"): ${result.reason}`)
+    // S3 criterion 2.6 (failedReopenStep, tested in reopen-queue.test.ts): only
+    // a timeout on a backend the probe CONFIRMED healthy puts the fault on this
+    // window; the queue sets it aside and continues. A failed probe, or a
+    // timeout with backend health unknown, still halts.
+    const step = failedReopenStep(expectedProfile, result)
+
+    rememberLog(
+      step.skip
+        ? `[session-windows] reopen skipped ${entry.windowId} (profile "${expectedProfile}"): not ready in time on a healthy backend; continuing: ${result.reason}`
+        : `[session-windows] reopen halted at ${entry.windowId} (profile "${expectedProfile}"): ${result.reason}`
+    )
 
     // Only a window THIS QUEUE created is torn down, so a retry recreates it
     // fresh and genuinely re-verifies it (triad review round 2, Codex #2). A
@@ -14454,7 +14577,7 @@ async function runReopenEntry(entry: any): Promise<ReopenStep> {
       win.destroy()
     }
 
-    return { ok: false, profile: expectedProfile, reason: result.reason }
+    return step
   }
 
   return { ok: true }
@@ -16137,6 +16260,13 @@ ipcMain.handle('hermes:window:closeAllSessionWindows', async () => {
 // session-windows-state.json and reopens each saved entry through the
 // registry, so an already-open session just gets focused, never duplicated.
 ipcMain.handle('hermes:window:reopenSessionWindows', async () => {
+  // Turned away while a restart reopens the saved windows: the renderer shows the reason instead of success.
+  if (restartReopenCursor.isRunning) {
+    rememberLog(`[session-windows] reopen refused: ${RESTART_REOPENING}`)
+
+    return { ok: false, error: RESTART_REOPENING }
+  }
+
   // Fire-and-forget: the sequential connection-aware reopen can take several
   // seconds across many windows; the renderer shouldn't block on it.
   void reopenSessionWindows().catch(err =>
@@ -16155,6 +16285,24 @@ ipcMain.handle('hermes:window:resumeReopenSessionWindows', async () => {
 
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
+})
+// S3: reopen work an earlier run left unfinished, reported to the main window
+// so it can offer "Retry remaining windows". It never resumes anything; a
+// corrupt or exhausted cursor is reported once and then removed. A live queue
+// reports through hermes:window:reopen-halted instead.
+ipcMain.handle('hermes:window:pendingSessionReopen', event => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    return null
+  }
+
+  // A restart reopening the saved windows reports on them in its own result dialog, and turns a Retry away meanwhile.
+  if (reopenQueue.isActive || reopenQueue.haltedIds.length > 0 || restartReopenCursor.isRunning) {
+    return null
+  }
+
+  return settleLaunchReopenStatus<any>(reopenCursor, loadSessionWindowsState(), windowId =>
+    savedWindowLayout.isForgotten(windowId)
+  )
 })
 // A peer window reports the session it is currently showing (null = a fresh
 // chat) so its saved entry reopens it there.
@@ -16290,21 +16438,172 @@ const hudIpc = registerHudIpc({
   }
 })
 
-ipcMain.handle('hermes:backend:recycle', async (_event, profile) => {
-  // Models-page recovery after a code-skew 503 (#97046): kill the owned
-  // SSH serve (if any) before the local child so reconnect cannot reuse a
-  // stale lockfile. Soft primary teardown keeps the renderer shell mounted.
-  await recycleOwnedBackend({
+// Kill the owned SSH serve (if any) before the local child so a reconnect
+// cannot reuse a stale lockfile; the soft primary teardown keeps the renderer
+// shell mounted. Teardown only: the respawn follows the renderers' reconnect
+// after sendConnectionApplied.
+function recycleOwnedBackendFor(profile: string) {
+  return recycleOwnedBackend({
     notifyApplied: sendConnectionApplied,
     primaryProfile: primaryProfileKey(),
-    profile: typeof profile === 'string' ? profile : '',
+    profile,
     teardownPool: teardownPoolBackendAndWait,
     teardownPrimary: () => teardownPrimaryBackendAndWait({ soft: true }),
     teardownSsh: value => teardownSshConnection(value || null)
   })
+}
+
+ipcMain.handle('hermes:backend:recycle', async (_event, profile) => {
+  // Models-page recovery after a code-skew 503 (#97046).
+  await recycleOwnedBackendFor(typeof profile === 'string' ? profile : '')
 
   return { ok: true }
 })
+
+// --- Q7 "Restart Backend" (command palette; also the Window menu on macOS) --
+// Asks first, records the saved windows and the chats mid-turn, stops the
+// local primary through the same teardown as hermes:backend:recycle, waits
+// for the respawn, then reopens the saved windows
+// (backend-restart-control.ts over backend-restart-command.ts).
+const BACKEND_RESTART_RECORD_PATH = path.join(app.getPath('userData'), 'backend-restart-record.json')
+
+// The one backend Restart Backend restarts: the main backend Hermes runs on
+// this computer. A main profile routed to another machine (SSH, URL, cloud) is
+// refused: teardown only drops the connection there, and a Windows SSH
+// remote's serve is not even stopped (teardownSshState), so health afterwards
+// would not prove a restart. A managed update owns the primary while it
+// restores it. Same route resolution as resolveRemoteBackend.
+function backendRestartTarget(): RestartTarget {
+  const profile = primaryProfileKey()
+  const profileKey = String(profile || '').trim() || 'default'
+
+  if ([...managedPrimaryRestoreOwners.values()].some(owner => owner.profile === profileKey)) {
+    return { reason: 'A Hermes update is restoring the main backend. Try again once it has finished.', supported: false }
+  }
+
+  const route = resolveDesktopRemoteRoute({
+    config: readDesktopConnectionConfig(),
+    env: {
+      token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
+      url: process.env.HERMES_DESKTOP_REMOTE_URL
+    },
+    profile,
+    registry: readDesktopConnectionsRegistry()
+  })
+
+  if (route) {
+    const over = route.kind === 'ssh' ? ' over SSH' : ''
+
+    return {
+      reason: `The main profile ("${profileKey}") uses a backend that runs on another machine${over}. Restart Backend only restarts a backend Hermes runs on this computer; restart that one where it runs.`,
+      supported: false
+    }
+  }
+
+  return { profile: profileKey, supported: true }
+}
+
+// The restart's own reopen on the durable reopen cursor (reopen-cursor.ts): every saved window it read is saved there
+// before the backend stops, and each leaves once it is verified, so a crash partway through leaves the rest for
+// "Retry remaining windows". As it stops the backend it drops a remainder a Reopen left parked for Retry: the restart
+// reopens those windows itself.
+const restartReopenCursor = createRestartReopenCursor({
+  store: reopenCursor,
+  queue: reopenQueue,
+  isForgotten: windowId => savedWindowLayout.isForgotten(windowId),
+  log: rememberLog
+})
+
+const backendRestartControl = createBackendRestartControl<any>({
+  activeWork: () => mergeActiveWork(activeWorkByWebContents.values()),
+  target: backendRestartTarget,
+  isMac: IS_MAC,
+  // Only a running reopen waits: a remainder parked for Retry does not block the restart, which is the way to recover.
+  reopenInProgress: () => reopenQueue.isActive,
+  readSavedWindows: () => restartReopenCursor.read(readSessionWindowsState()),
+  // Read back for the confirm by trusted main only: the path resolved above, never one a renderer names.
+  // readRecordText refuses non-files and anything over 1 MiB; the readback gives up after 5 s.
+  readLastRecord: () => readBackendRestartRecord(BACKEND_RESTART_RECORD_PATH, readRecordText),
+  recordLocation: BACKEND_RESTART_RECORD_PATH,
+  writeRecord: async text => {
+    fs.mkdirSync(path.dirname(BACKEND_RESTART_RECORD_PATH), { recursive: true })
+    writeFileAtomic(BACKEND_RESTART_RECORD_PATH, text)
+  },
+  recycle: () => {
+    restartReopenCursor.stopping()
+
+    return recycleOwnedBackendFor('')
+  },
+  waitForReady: async signal => {
+    const connection = await connectDesktopProfileRoute({ connectionId: null, profile: primaryProfileKey() })
+    await waitForHermes(connection.baseUrl, connection.token, signal, connection.authMode, connection.headers)
+
+    return true
+  },
+  // A window forgotten while the restart runs closed on purpose: 'skipped',
+  // not a failure (reopen-queue.ts). A window leaves the reopen cursor only
+  // once runReopenEntry has verified it.
+  runEntry: entry =>
+    restartReopenCursor.track(
+      entry.windowId,
+      savedWindowLayout.isForgotten(entry.windowId) ? Promise.resolve('skipped' as const) : runReopenEntry(entry)
+    ),
+  describeWindow: entry => (entry.sessionId ? `${entry.windowId} (session ${entry.sessionId})` : entry.windowId),
+  log: message => rememberLog(`[backend-restart] ${message}`)
+})
+
+// The dialogs belong to the window that asked (parent first); with that
+// window gone they are app-modal.
+function backendRestartUi(parent?: BrowserWindow | null): BackendRestartUi {
+  const owner = () => (parent && !parent.isDestroyed() ? parent : null)
+
+  return {
+    confirm: async options => {
+      const owned = owner()
+      const { response } = owned ? await dialog.showMessageBox(owned, options) : await dialog.showMessageBox(options)
+
+      return response
+    },
+    inform: message => {
+      const owned = owner()
+      const options = { ...message, buttons: ['OK'], noLink: true }
+
+      return owned ? dialog.showMessageBox(owned, options) : dialog.showMessageBox(options)
+    }
+  }
+}
+
+function requestBackendRestart(parent?: BrowserWindow | null): Promise<BackendRestartResult> {
+  const ui = backendRestartUi(parent)
+  // Only a request that reaches the confirm can run a restart. One turned away as already restarting never does, so
+  // it must not end another request's restart below.
+  let asked = false
+
+  // A restart's own reopen is over once its result is shown, or once its request settles without one (a throw):
+  // restartReopenCursor then lets a Reopen or a Retry run again (R-H2-3).
+  const ended = () => {
+    if (asked) {
+      restartReopenCursor.finished()
+    }
+  }
+
+  return backendRestartControl
+    .request({
+      confirm: options => {
+        asked = true
+
+        return ui.confirm(options)
+      },
+      inform: message => {
+        ended()
+
+        return ui.inform(message)
+      }
+    })
+    .finally(ended)
+}
+
+ipcMain.handle('hermes:backend:restart', event => requestBackendRestart(BrowserWindow.fromWebContents(event.sender)))
 
 // Renderer "Reload and retry": one teardown per failure however many windows click Retry
 // (the 08-27 reset storm). Clear the latched failure and reset connection state so the next
@@ -18313,6 +18612,7 @@ app.on('before-quit', () => {
 // Close the pooled keep-alive sockets on quit so lingering connections can't
 // hold the event loop open or leak FDs past app teardown.
 app.on('will-quit', () => {
+  hostCommitPressure.stop()
   sshIsolatedKeepalives.stopAll()
   destroyKeepaliveAgents()
   nativeNotifications.dispose()
@@ -19257,6 +19557,9 @@ app.whenReady().then(() => {
   if (CRASH_DIAGNOSTICS) {
     startChromiumLogWatcher(CHROMIUM_LOG_PATH)
   }
+
+  // S5: background commit reads; the first waits out boot's own PowerShell probes.
+  hostCommitPressure.start()
 
   const systemCa = installWindowsSystemCaTrust(tls)
 

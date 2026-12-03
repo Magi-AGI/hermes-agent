@@ -8,10 +8,12 @@ import {
   $queuedPromptsBySession,
   enqueueQueuedPrompt,
   getQueuedPrompts,
+  MAX_AUTO_DRAIN_ATTEMPTS,
   parkQueuedPrompts
 } from '@/store/composer-queue'
 import { $sessions, setSessions, setSessionsLoading } from '@/store/session'
 import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
+import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 import type { SessionInfo } from '@/types/hermes'
 
 import { useBackgroundQueueDrain } from './use-background-queue-drain'
@@ -274,4 +276,82 @@ describe('useBackgroundQueueDrain', () => {
 
     await waitFor(() => expect(getQueuedPrompts('stored-session-a')).toHaveLength(0))
   })
+})
+
+describe('useBackgroundQueueDrain with delegated children (S8 item 1)', () => {
+  beforeEach(() => {
+    vi.useRealTimers()
+    clearAllSessionStates()
+    setSessionsLoading(false)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    $subagentsBySession.set({})
+    $sessions.set([])
+    setSessionsLoading(true)
+    clearAllSessionStates()
+  })
+
+  it('holds a queue while its session waits on delegated children, then drains once they finish', async () => {
+    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+    const submitText = vi.fn(async () => true)
+
+    // The parent turn has settled, but a child it delegated is still running: its completion arrives as a new turn.
+    publishSessionState('rt-session-a', createClientSessionState('stored-session-a'))
+    upsertSubagent('rt-session-a', { status: 'running', subagent_id: 'child' }, true, 'subagent.start')
+    enqueueQueuedPrompt('stored-session-a', { attachments: [], text: 'after the delegation' })
+
+    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(submitText).not.toHaveBeenCalled()
+
+    act(() => {
+      upsertSubagent('rt-session-a', { status: 'completed', subagent_id: 'child' }, false, 'subagent.complete')
+    })
+
+    await waitFor(() => expect(submitText).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(getQueuedPrompts('stored-session-a')).toEqual([]))
+  })
+
+  it('does not spend its retry budget when a drain loses the race to a turn that just started', async () => {
+    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+    let lost = 0
+
+    const submitText = vi.fn(async () => {
+      if (lost < MAX_AUTO_DRAIN_ATTEMPTS) {
+        lost += 1
+        // The delegation's completion turn won: the session is busy again by the time the send is refused.
+        publishSessionState('rt-session-a', { ...createClientSessionState('stored-session-a'), busy: true })
+
+        return false
+      }
+
+      return true
+    })
+
+    publishSessionState('rt-session-a', createClientSessionState('stored-session-a'))
+    enqueueQueuedPrompt('stored-session-a', { attachments: [], text: 'queued during the turn' })
+
+    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+
+    for (let race = 1; race <= MAX_AUTO_DRAIN_ATTEMPTS; race += 1) {
+      await waitFor(() => expect(submitText).toHaveBeenCalledTimes(race), { timeout: 3000 })
+
+      // That turn settles; the queued send may go again.
+      act(() => {
+        publishSessionState('rt-session-a', createClientSessionState('stored-session-a'))
+      })
+    }
+
+    await waitFor(() => expect(submitText).toHaveBeenCalledTimes(MAX_AUTO_DRAIN_ATTEMPTS + 1), { timeout: 3000 })
+    await waitFor(() => expect(getQueuedPrompts('stored-session-a')).toEqual([]))
+  }, 20_000)
 })

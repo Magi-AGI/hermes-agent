@@ -4,6 +4,7 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { useSessionSlice } from '@/lib/use-session-slice'
+import { queueSessionAwaitsDelegation, queueSessionHeld } from '@/store/background-delegation'
 import { type ComposerAttachment } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
 import {
@@ -22,7 +23,9 @@ import {
   updateQueuedPrompt
 } from '@/store/composer-queue'
 import { notify } from '@/store/notifications'
-import { $sessionsLoading } from '@/store/session'
+import { $sessions, $sessionsLoading, idsShareLineage } from '@/store/session'
+import { $workingSessionIds } from '@/store/session-states'
+import { $subagentsBySession } from '@/store/subagents'
 
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { useComposerScope } from '../scope'
@@ -82,6 +85,26 @@ export function useComposerQueue({
   const parkedSessions = useStore($parkedQueueSessions)
   const queueParked = Boolean(activeQueueSessionKey && parkedSessions[activeQueueSessionKey])
   const sessionsLoading = useStore($sessionsLoading)
+
+  // Delegated children keep the session held after its own turn settles: their
+  // completion arrives as a new turn. Subscribed, so the drain re-checks when
+  // they finish; keyed by runtime id, so translated onto this queue's key.
+  const subagentsBySession = useStore($subagentsBySession)
+
+  const awaitingDelegation = activeQueueSessionKey
+    ? queueSessionAwaitsDelegation(activeQueueSessionKey, subagentsBySession)
+    : false
+
+  // The whole chat's working set, read as the background drain reads it:
+  // another runtime of this conversation mid-turn holds the queue here too, so
+  // both drains agree and a refusal can't re-fire every 750 ms unbudgeted.
+  // $sessions is subscribed for the lineage metadata both gates read.
+  const sessions = useStore($sessions)
+  const workingSessionIds = useStore($workingSessionIds)
+
+  const chatWorking = activeQueueSessionKey
+    ? workingSessionIds.some(workingId => idsShareLineage(activeQueueSessionKey, workingId, sessions))
+    : false
 
   const [queueEdit, setQueueEdit] = useState<QueueEditState | null>(null)
   queueEditRef.current = queueEdit
@@ -335,7 +358,7 @@ export function useComposerQueue({
   // a stale-session 404) can't strand the entry permanently nor spin-loop. The
   // drain lock serializes sends; a remount/reconnect resets the failure counts.
   const autoDrainNext = useCallback(() => {
-    if (busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey) {
+    if (busy || chatWorking || awaitingDelegation || queueParked || drainingQueueRef.current || !activeQueueSessionKey) {
       return
     }
 
@@ -349,10 +372,21 @@ export function useComposerQueue({
     let retryTimer: ReturnType<typeof setTimeout> | undefined
 
     const onFail = () => {
-      if (cancelled) {
+      // Refused while the session is held again (a turn started meanwhile,
+      // typically an async delegation's completion): a lost race, not a
+      // failure. Keep the budget; the retry re-checks the gate before sending.
+      if (queueSessionHeld(activeQueueSessionKey)) {
+        if (!cancelled) {
+          retryTimer = setTimeout(() => setDrainRetryTick(tick => tick + 1), 750)
+        }
+
         return
       }
 
+      // A genuine failure counts even after this effect was cleaned up. The
+      // attempt itself marks the session busy, so that edge cancels the effect
+      // before the failure lands; uncounted, a send that fails every time
+      // re-fires on each idle edge without bound. Scheduling still stops.
       const fails = (drainFailuresRef.current.get(entry.id) ?? 0) + 1
       drainFailuresRef.current.set(entry.id, fails)
 
@@ -363,7 +397,7 @@ export function useComposerQueue({
           title: t.composer.queueStuckTitle,
           message: t.composer.queueStuckBody
         })
-      } else {
+      } else if (!cancelled) {
         retryTimer = setTimeout(() => setDrainRetryTick(tick => tick + 1), 750 * fails)
       }
     }
@@ -382,7 +416,17 @@ export function useComposerQueue({
       cancelled = true
       clearTimeout(retryTimer)
     }
-  }, [activeQueueSessionKey, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
+  }, [
+    activeQueueSessionKey,
+    awaitingDelegation,
+    busy,
+    chatWorking,
+    pickDrainHead,
+    queueParked,
+    queuedPrompts,
+    runDrain,
+    t
+  ])
 
   // Re-key on a runtime session-id change. A stable stored id (queueSessionKey)
   // never churns, so a change there is a real session switch and must NOT
@@ -411,10 +455,26 @@ export function useComposerQueue({
       return
     }
 
-    if (shouldAutoDrain({ isBusy: busy, parked: queueParked, queueLength: queuedPrompts.length })) {
+    if (
+      shouldAutoDrain({
+        awaitingDelegation,
+        isBusy: busy || chatWorking,
+        parked: queueParked,
+        queueLength: queuedPrompts.length
+      })
+    ) {
       return autoDrainNext()
     }
-  }, [autoDrainNext, busy, drainRetryTick, queueParked, queuedPrompts.length, sessionsLoading])
+  }, [
+    autoDrainNext,
+    awaitingDelegation,
+    busy,
+    chatWorking,
+    drainRetryTick,
+    queueParked,
+    queuedPrompts.length,
+    sessionsLoading
+  ])
 
   // Queue-edit cleanup: on session swap the scope effect already stashed the
   // edit snapshot; only restore into the composer when still on the same scope.

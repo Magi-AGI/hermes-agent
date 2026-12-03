@@ -5,6 +5,7 @@ import type { ScreenshotApi } from '../electron/command-screenshot-types'
 import type { HermesNotification } from '../electron/notification-types'
 import type { PoolLimits } from '../electron/pool-limits'
 
+import type { PendingSessionReopen, SessionReopenHalt, SessionReopenResumeResult } from './app/gateway/reopen-notice'
 import type { WakeIndicatorState } from './lib/wake-indicator'
 import type {
   PetOverlayBounds,
@@ -571,9 +572,10 @@ declare global {
         error?: string
       }) => void
       onSessionReopenHalted?: (
-        callback: (payload: { restoredCount: number; totalCount: number; profile: string | null; reason?: string }) => void
+        callback: (payload: SessionReopenHalt) => void
       ) => () => void
-      resumeReopenSessionWindows?: () => Promise<{ ok: boolean; error?: string }>
+      resumeReopenSessionWindows?: () => Promise<SessionReopenResumeResult>
+      getPendingSessionReopen?: () => Promise<PendingSessionReopen>
       onWindowStateChanged?: (callback: (payload: HermesWindowState) => void) => () => void
       onFocusSession?: (callback: (sessionId: string) => void) => () => void
       onNotificationAction?: (callback: (payload: { actionId: string; sessionId?: string }) => void) => () => void
@@ -596,6 +598,24 @@ declare global {
       getBootstrapState: () => Promise<DesktopBootstrapState>
       continueBootstrapLocal: () => Promise<{ ok: boolean }>
       recycleBackend?: (profile?: null | string) => Promise<{ ok: boolean }>
+      /** Q7 "Restart Backend": main asks first, runs the restart and shows the outcome; resolves with what happened. */
+      restartBackend?: () => Promise<{
+        error?: string
+        kind:
+          | 'already-restarting'
+          | 'cancelled'
+          | 'not-ready'
+          | 'not-recorded'
+          | 'reopen-running'
+          | 'restarted'
+          | 'stop-failed'
+          | 'unsupported'
+        profile?: string
+        reason?: string
+        restored?: number
+        skipped?: string[]
+        total?: number
+      }>
       /** `retry`: the boot-failure overlay's Retry, superseded by a reset newer than this document. */
       resetBootstrap: (request?: { retry?: boolean }) => Promise<{ ok: boolean; performed?: boolean }>
       repairBootstrap: () => Promise<{ ok: boolean }>
@@ -608,6 +628,9 @@ declare global {
       /** Restart the app in place — loads the swapped bundle when bundleSwapPending. */
       relaunchApp?: () => Promise<void>
       getRemoteDisplayReason?: () => Promise<string | null>
+      /** S5 host commit pressure (read-only). Optional: an older preload doesn't answer. */
+      getHostCommitPressure?: () => Promise<DesktopHostCommitPressure>
+      onHostCommitPressure?: (callback: (state: DesktopHostCommitPressure) => void) => () => void
       updates: {
         check: (opts?: { force?: boolean }) => Promise<DesktopUpdateStatus>
         apply: (opts?: DesktopUpdateApplyOptions) => Promise<DesktopUpdateApplyResult>
@@ -710,6 +733,35 @@ export interface DesktopMachineProfile {
    *  guided chat, never a default. The renderer blocklists handles that are
    *  not a name before offering it. */
   username: string
+}
+
+/** One S5 top consumer: per-process private commit (Private Bytes), summed by image name. */
+export interface DesktopHostCommitConsumer {
+  /** Process image name only: never a window title, path or command line. */
+  name: string
+  processCount: number
+  privateCommitBytes: number
+}
+
+/** S5 host commit pressure, read by main (electron/host-commit-pressure.ts) and pushed on change. */
+export interface DesktopHostCommitPressure {
+  /** False off Windows: there is no commit monitor there. */
+  supported: boolean
+  /** Increments with every read; a lower seq than one already applied is stale. */
+  seq: number
+  level: 'normal' | 'warning' | 'restart-recommended'
+  /** 'unavailable' carries no number on purpose: never 0, never a RAM figure. */
+  reading:
+    | { status: 'pending' }
+    | { status: 'ok'; at: number; committedBytes: number; limitBytes: number; percent: number }
+    | { status: 'unavailable'; at: number; reason: string }
+  lastOk: { at: number; committedBytes: number; limitBytes: number; percent: number } | null
+  consumers:
+    | { status: 'pending' }
+    | { status: 'ok'; top: DesktopHostCommitConsumer[] }
+    | { status: 'unavailable'; reason: string }
+  consecutiveUnavailable: number
+  unavailableReads: number
 }
 
 export type DesktopUninstallMode = 'full' | 'gui' | 'lite'

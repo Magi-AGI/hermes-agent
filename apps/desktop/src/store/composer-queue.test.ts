@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ComposerAttachment } from './composer'
 import {
@@ -273,6 +273,64 @@ describe('hidden entries', () => {
     expect(getQueuedPrompts('hidden-session').map(({ text, displayKind }) => ({ text, displayKind }))).toEqual([
       { text: '[setup] links opened', displayKind: 'hidden' },
       { text: 'Start without connections.', displayKind: undefined }
+    ])
+  })
+})
+
+describe('shouldAutoDrain with delegated children (S8 item 1)', () => {
+  it('holds while the session waits on delegated children, whose completion arrives as a new turn', () => {
+    expect(shouldAutoDrain({ awaitingDelegation: true, isBusy: false, queueLength: 1 })).toBe(false)
+    expect(shouldAutoDrain({ awaitingDelegation: false, isBusy: false, queueLength: 1 })).toBe(true)
+  })
+})
+
+describe('enqueueQueuedPrompt keeps a retargeted send in its original place (S8 fix, retarget order)', () => {
+  const KEY = 'stored-retarget-order'
+
+  beforeEach(() => {
+    $queuedPromptsBySession.set({})
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    $queuedPromptsBySession.set({})
+  })
+
+  it('inserts by its original time: ahead of entries queued after it, behind those queued before', () => {
+    const now = vi.spyOn(Date, 'now')
+
+    now.mockReturnValue(1_000)
+    enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued before' })
+    now.mockReturnValue(3_000)
+    enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued after' })
+    now.mockReturnValue(4_000)
+    enqueueQueuedPrompt(KEY, { attachments: [], queuedAt: 2_000, text: 'sent at 2000, retargeted later' })
+
+    expect(getQueuedPrompts(KEY).map(entry => entry.text)).toEqual([
+      'queued before',
+      'sent at 2000, retargeted later',
+      'queued after'
+    ])
+  })
+
+  it('keeps two distinct sends that share text and millisecond as two entries: identity is never guessed (S8 dedup)', () => {
+    const now = vi.spyOn(Date, 'now')
+
+    now.mockReturnValue(1_000)
+    enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued before' })
+    now.mockReturnValue(3_000)
+    enqueueQueuedPrompt(KEY, { attachments: [], text: 'queued after' })
+    now.mockReturnValue(4_000)
+
+    const first = enqueueQueuedPrompt(KEY, { attachments: [], queuedAt: 2_000, text: 'same words' })
+    const second = enqueueQueuedPrompt(KEY, { attachments: [], queuedAt: 2_000, text: 'same words' })
+
+    expect(second?.id).not.toBe(first?.id)
+    expect(getQueuedPrompts(KEY).map(entry => entry.text)).toEqual([
+      'queued before',
+      'same words',
+      'same words',
+      'queued after'
     ])
   })
 })

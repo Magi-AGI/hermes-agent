@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { createClientSessionState } from '@/lib/chat-runtime'
 import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
@@ -11,6 +12,8 @@ import {
   parkQueuedPrompts
 } from '@/store/composer-queue'
 import { setSessionsLoading } from '@/store/session'
+import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
+import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
 import type { QueueEditState } from '../composer-utils'
 import type { ChatBarProps } from '../types'
@@ -287,5 +290,140 @@ describe('useComposerQueue park integration', () => {
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
     expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0)
+  })
+})
+
+describe('useComposerQueue with delegated children (S8 item 1)', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    clearAllSessionStates()
+    setSessionsLoading(false)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    $subagentsBySession.set({})
+    clearAllSessionStates()
+    setSessionsLoading(true)
+  })
+
+  it('holds the queue while the session waits on delegated children, then drains once they finish', async () => {
+    publishSessionState('rt-session-queue-hook', createClientSessionState(SESSION_KEY))
+    upsertSubagent('rt-session-queue-hook', { status: 'running', subagent_id: 'child' }, true, 'subagent.start')
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'after the delegation' })
+
+    const { onSubmit } = renderQueueHook()
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    act(() => {
+      upsertSubagent('rt-session-queue-hook', { status: 'completed', subagent_id: 'child' }, false, 'subagent.complete')
+    })
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('useComposerQueue failure bound (S8 item 3)', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    clearAllSessionStates()
+    setSessionsLoading(false)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    clearAllSessionStates()
+    setSessionsLoading(true)
+  })
+
+  it('stops retrying a queued send that fails every time, even though each attempt marks the session busy', async () => {
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'fails every time' })
+
+    const { hook, onSubmit } = renderQueueHook({ busy: true })
+    let settle: (accepted: boolean) => void = () => undefined
+
+    onSubmit.mockImplementation(
+      () =>
+        new Promise<boolean>(resolve => {
+          settle = resolve
+        })
+    )
+
+    for (let attempt = 1; attempt <= MAX_AUTO_DRAIN_ATTEMPTS + 2; attempt += 1) {
+      // Idle: the drain may send.
+      hook.rerender({ busy: false })
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      // As the real submit does, the attempt marks the session busy, then fails and releases it.
+      hook.rerender({ busy: true })
+      await act(async () => {
+        settle(false)
+        await Promise.resolve()
+      })
+    }
+
+    hook.rerender({ busy: false })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(onSubmit.mock.calls.length).toBeLessThanOrEqual(MAX_AUTO_DRAIN_ATTEMPTS)
+    expect(getQueuedPrompts(SESSION_KEY).map(entry => entry.text)).toEqual(['fails every time'])
+  })
+})
+
+describe('useComposerQueue holds on the whole chat, like the background drain (S8 fix, finding 3)', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    clearAllSessionStates()
+    setSessionsLoading(false)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $queuedPromptsBySession.set({})
+    $parkedQueueSessions.set({})
+    clearAllSessionStates()
+    setSessionsLoading(true)
+  })
+
+  it('holds the queue while another runtime of the same chat is mid-turn, then drains once it settles', async () => {
+    publishSessionState('rt-other-runtime', { ...createClientSessionState(SESSION_KEY), busy: true })
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'wait for the other runtime' })
+
+    // This view's own busy prop is false: only the chat-wide working set says it is mid-turn.
+    const { onSubmit } = renderQueueHook()
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    act(() => {
+      publishSessionState('rt-other-runtime', createClientSessionState(SESSION_KEY))
+    })
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
   })
 })

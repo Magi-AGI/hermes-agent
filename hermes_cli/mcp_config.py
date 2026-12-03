@@ -454,7 +454,17 @@ def _probe_single_server(
             details["initialized"] = False
         try:
             server = await asyncio.wait_for(_connect_server(name, config), timeout=connect_timeout)
-        except asyncio.TimeoutError:
+        except BaseException as exc:
+            # The claim tells _connect_server that we own the task on failure (discovery parks or reaps
+            # it), but a probe never adopts a server: reap it here, or its parked run task keeps
+            # self-probing (an OAuth server: re-POSTing a rejected refresh) for the MCP loop's life.
+            if claimed:
+                try:
+                    await claimed[0].shutdown()
+                except Exception as shutdown_exc:  # noqa: BLE001 -- best-effort reap, keep the real error
+                    logger.debug("MCP probe '%s': shutdown after failed connect failed: %s", name, shutdown_exc)
+            if not isinstance(exc, asyncio.TimeoutError):
+                raise
             # str(TimeoutError()) is '' — printed verbatim it was a blank "Authentication failed:".
             raise TimeoutError(
                 f"Connecting to MCP server '{name}' timed out after {float(connect_timeout):.0f}s "

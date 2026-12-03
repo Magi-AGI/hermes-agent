@@ -12,8 +12,10 @@ import {
   createComposerAttachmentOccurrenceId,
   createComposerAttachmentScope,
   migrateSessionDraft,
+  reloadPersistedDrafts,
   removeComposerAttachment,
   requestVoiceConversationStart,
+  SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY,
   SESSION_DRAFTS_STORAGE_KEY,
   stashSessionDraft,
   takeSessionDraft,
@@ -328,5 +330,234 @@ describe('session drafts', () => {
 
     clearSessionDraft(null)
     clearSessionDraft('to')
+  })
+
+  it('keeps staged attachment chips across a relaunch, not just the text', async () => {
+    stashSessionDraft('session-a', 'read these', [attachment({ id: 'file:a', path: '/w/a.pdf' })])
+
+    vi.resetModules()
+    const relaunched = await import('./composer')
+    const restored = relaunched.takeSessionDraft('session-a')
+
+    expect(restored.text).toBe('read these')
+    expect(restored.attachments).toHaveLength(1)
+    expect(restored.attachments[0]?.path).toBe('/w/a.pdf')
+  })
+
+  it('drops upload state and the gateway staging ref so a restored chip re-stages on the next send', async () => {
+    stashSessionDraft('session-a', 'still uploading', [
+      attachment({ attachedSessionId: 'dead-session', id: 'file:a', path: '/w/a.pdf', uploadState: 'uploading' })
+    ])
+
+    vi.resetModules()
+    const relaunched = await import('./composer')
+    const [restored] = relaunched.takeSessionDraft('session-a').attachments
+
+    expect(restored?.path).toBe('/w/a.pdf')
+    expect(restored?.attachedSessionId).toBeUndefined()
+    expect(restored?.uploadState).toBeUndefined()
+  })
+
+  it('never persists preview or thumbnail data URLs', async () => {
+    stashSessionDraft('session-a', 'look at this', [
+      attachment({
+        id: 'image:a',
+        kind: 'image',
+        path: '/w/shot.png',
+        previewUrl: 'data:image/png;base64,BBBB',
+        thumbnailUrl: 'data:image/png;base64,AAAA'
+      })
+    ])
+
+    const stored = window.localStorage.getItem(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY)
+
+    // The chips have their own key, and no blob crosses the quota boundary into it.
+    expect(stored).toEqual(expect.any(String))
+    expect(stored).not.toContain('data:')
+
+    vi.resetModules()
+    const relaunched = await import('./composer')
+    const [restored] = relaunched.takeSessionDraft('session-a').attachments
+
+    expect(restored?.path).toBe('/w/shot.png')
+    expect(restored?.thumbnailUrl).toBeUndefined()
+    expect(restored?.previewUrl).toBeUndefined()
+  })
+
+  it('restores nothing and throws nothing when the stored attachments are corrupt', async () => {
+    window.localStorage.setItem(SESSION_DRAFTS_STORAGE_KEY, JSON.stringify({ 'session-a': 'text survives' }))
+    window.localStorage.setItem(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY, '{"session-a": "not-a-list"')
+
+    vi.resetModules()
+    const relaunching = import('./composer')
+
+    await expect(relaunching).resolves.toBeDefined()
+
+    const relaunched = await relaunching
+
+    expect(relaunched.takeSessionDraft('session-a').text).toBe('text survives')
+    expect(relaunched.takeSessionDraft('session-a').attachments).toEqual([])
+  })
+
+  it('bounds the chips it keeps per draft and skips terminal chips', async () => {
+    const terminal = attachment({ id: 'terminal:build', kind: 'terminal', refText: 'build' })
+    const files = Array.from({ length: 15 }, (_, index) => attachment({ id: `file:${index}`, path: `/w/${index}.txt` }))
+
+    // The terminal chip goes first, so only the kind rule (not the bound) can keep it out.
+    stashSessionDraft('session-a', 'lots of files', [terminal, ...files])
+
+    vi.resetModules()
+    const relaunched = await import('./composer')
+    const restored = relaunched.takeSessionDraft('session-a').attachments
+
+    expect(restored).toHaveLength(12)
+    expect(restored.some(chip => chip.kind === 'terminal')).toBe(false)
+  })
+
+  it('drops a chip another window removed instead of resurrecting it on the next save', async () => {
+    const kept = attachment({ id: 'file:b', path: '/w/b.pdf' })
+
+    stashSessionDraft('session-a', 'shared draft', [attachment({ id: 'file:a', path: '/w/a.pdf' }), kept])
+
+    // The other window removes file:a from the same draft and saves.
+    vi.resetModules()
+    const otherWindow = await import('./composer')
+    otherWindow.stashSessionDraft('session-a', 'shared draft', [kept])
+
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a').attachments.map(chip => chip.id)).toEqual(['file:b'])
+
+    // This window's next save must not write the removed chip back for the next launch.
+    stashSessionDraft('session-a', 'shared draft', takeSessionDraft('session-a').attachments)
+    vi.resetModules()
+    const relaunched = await import('./composer')
+
+    expect(relaunched.takeSessionDraft('session-a').attachments.map(chip => chip.id)).toEqual(['file:b'])
+  })
+
+  it('keeps the live blobs and upload state of a chip both windows still hold', async () => {
+    const thumbnailUrl = 'data:image/png;base64,AAAA'
+    const image = attachment({ id: 'image:a', kind: 'image', path: '/w/a.png', thumbnailUrl, uploadState: 'uploading' })
+
+    stashSessionDraft('session-a', 'shared draft', [image, attachment({ id: 'file:b', path: '/w/b.pdf' })])
+
+    // The other window keeps the image, drops file:b and edits the text; its snapshot carries no blob or upload state.
+    vi.resetModules()
+    const otherWindow = await import('./composer')
+    const [restoredImage] = otherWindow.takeSessionDraft('session-a').attachments
+    otherWindow.stashSessionDraft('session-a', 'shared draft, edited', restoredImage ? [restoredImage] : [])
+
+    reloadPersistedDrafts()
+
+    const draft = takeSessionDraft('session-a')
+
+    expect(draft.text).toBe('shared draft, edited')
+    expect(draft.attachments.map(chip => chip.id)).toEqual(['image:a'])
+    expect(draft.attachments[0]?.path).toBe('/w/a.png')
+    expect(draft.attachments[0]?.thumbnailUrl).toBe(thumbnailUrl)
+    expect(draft.attachments[0]?.uploadState).toBe('uploading')
+  })
+
+  it('picks up a chip another window added to the same draft', async () => {
+    stashSessionDraft('session-a', 'shared draft', [attachment({ id: 'file:a', path: '/w/a.pdf' })])
+
+    vi.resetModules()
+    const otherWindow = await import('./composer')
+    otherWindow.stashSessionDraft('session-a', 'shared draft', [
+      ...otherWindow.takeSessionDraft('session-a').attachments,
+      attachment({ id: 'file:c', path: '/w/c.pdf' })
+    ])
+
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a').attachments.map(chip => chip.id)).toEqual(['file:a', 'file:c'])
+  })
+
+  it('reloads when another window changes only the chips, with the text unchanged', async () => {
+    stashSessionDraft('session-a', 'shared draft', [attachment({ id: 'file:a', path: '/w/a.pdf' })])
+
+    // The other window removes the chip and saves: only the chip key changes.
+    vi.resetModules()
+    const otherWindow = await import('./composer')
+    otherWindow.stashSessionDraft('session-a', 'shared draft', [])
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY }))
+
+    expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: 'shared draft' })
+  })
+
+  it('keeps the chips no snapshot can carry: terminal chips and any past the persisted bound', async () => {
+    const terminal = attachment({ id: 'terminal:build', kind: 'terminal', refText: 'build' })
+    const files = Array.from({ length: 13 }, (_, index) => attachment({ id: `file:${index}`, path: `/w/${index}.txt` }))
+
+    stashSessionDraft('session-a', 'shared draft', [terminal, ...files])
+
+    // The other window holds the draft as restored (12 chips, no terminal chip) and saves it unchanged.
+    vi.resetModules()
+    const otherWindow = await import('./composer')
+    otherWindow.stashSessionDraft('session-a', 'shared draft', otherWindow.takeSessionDraft('session-a').attachments)
+
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a').attachments.map(chip => chip.id)).toEqual([
+      'terminal:build',
+      ...files.map(file => file.id)
+    ])
+  })
+
+  // B3: a draft holding only attachments must survive a reload, as a text draft does.
+  it('persists an attachment-only draft and restores its chips with empty text after a reload (B3)', async () => {
+    stashSessionDraft('session-a', '', [attachment({ id: 'file:a', path: '/w/a.pdf' })])
+
+    const stored = JSON.parse(window.localStorage.getItem(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY) ?? 'null') as Record<
+      string,
+      ComposerAttachment[]
+    > | null
+
+    // The chip itself is written to the attachments store, not only kept in memory.
+    expect(stored?.['session-a']?.map(chip => chip.id)).toEqual(['file:a'])
+
+    // A rehydrate from storage (the cross-window reload path) keeps the draft.
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a').text).toBe('')
+    expect(takeSessionDraft('session-a').attachments.map(chip => chip.id)).toEqual(['file:a'])
+
+    // So does a relaunch, which rebuilds every draft from storage.
+    vi.resetModules()
+    const relaunched = await import('./composer')
+    const restored = relaunched.takeSessionDraft('session-a')
+
+    expect(restored.text).toBe('')
+    expect(restored.attachments.map(chip => chip.id)).toEqual(['file:a'])
+    expect(restored.attachments[0]?.path).toBe('/w/a.pdf')
+  })
+
+  it('does not bring an attachment-only draft back once its chips are cleared (B3 guard)', async () => {
+    stashSessionDraft('session-a', '', [attachment({ id: 'file:a', path: '/w/a.pdf' })])
+    clearSessionDraft('session-a')
+
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: '' })
+
+    vi.resetModules()
+    const relaunched = await import('./composer')
+
+    expect(relaunched.takeSessionDraft('session-a')).toEqual({ attachments: [], text: '' })
+  })
+
+  it('writes no empty draft entry for a draft whose only chips cannot be restored (B3 guard)', () => {
+    stashSessionDraft('session-a', '', [attachment({ id: 'terminal:build', kind: 'terminal', refText: 'build' })])
+
+    const texts = JSON.parse(window.localStorage.getItem(SESSION_DRAFTS_STORAGE_KEY) ?? '{}') as Record<string, string>
+
+    const chips = JSON.parse(window.localStorage.getItem(SESSION_DRAFT_ATTACHMENTS_STORAGE_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >
+
+    expect('session-a' in texts).toBe(false)
+    expect('session-a' in chips).toBe(false)
   })
 })

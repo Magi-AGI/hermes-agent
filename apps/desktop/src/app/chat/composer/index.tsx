@@ -299,6 +299,7 @@ export function ChatBar({
     isHelpHint,
     isSteerableText,
     loadIntoComposer,
+    newChatRef,
     requestMainFocus,
     sessionIdRef,
     setComposerText,
@@ -438,6 +439,7 @@ export function ChatBar({
     focusInput,
     inputDisabled,
     loadIntoComposer,
+    newChatRef,
     // The submit engine's only cancel call is the Stop-button branch (busy +
     // empty composer) — an explicit halt, so it parks the queue.
     onCancel: haltRun,

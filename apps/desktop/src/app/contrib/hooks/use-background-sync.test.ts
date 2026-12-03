@@ -1,12 +1,16 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { en } from '@/i18n/en'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { sessionMessagesSignature } from '@/lib/session-signatures'
 import { $changeEventsAvailable, notifySessionsChanged, resetLiveSync } from '@/store/live-sync'
+import { $notifications, clearNotifications } from '@/store/notifications'
+import { $poolLimitsSettingsRequest, isLocalBackendSlotWaitTimeout } from '@/store/pool-limits'
 import {
   $activeSessionId,
   $selectedStoredSessionId,
+  $sessionResumeRequest,
   _resetSessionOwnerHintsForTests,
   setBusy,
   setCronSessions,
@@ -1135,5 +1139,105 @@ describe('isTypingBurstActive', () => {
 
     // Exactly one quiet threshold after the last key the keyboard is cold.
     expect(isTypingBurstActive(1_000_000 + 1_500)).toBe(false)
+  })
+})
+
+// Gap C, under the owner's S6 B3: "A DB read failure surfaces as an error; it
+// never silently serves the in-memory copy ... Add a user-reachable 'reload
+// from database' action." The active refresh raises the existing stale-history
+// notice. GC3 is a guard, NOT RED.
+describe('reconcileActiveTranscript database read failure (S6 B3, Gap C)', () => {
+  const NOTICE_ID = `history-reload:${ACTIVE_STORED_ID}`
+  const PRIVATE_PATH = '/home/someone/.hermes/state.db'
+
+  beforeEach(() => {
+    clearNotifications()
+    $sessionResumeRequest.set(null)
+    $poolLimitsSettingsRequest.set(0)
+  })
+
+  afterEach(() => {
+    clearNotifications()
+    $sessionResumeRequest.set(null)
+    $poolLimitsSettingsRequest.set(0)
+  })
+
+  it('GC1: says the shown history may be out of date and offers a reload from the database, keeping the screen and hiding backend text', async () => {
+    const fixture = makeRefresh()
+
+    vi.mocked(getLatestSessionMessages).mockRejectedValue(
+      new Error(`session history could not be read: unable to open ${PRIVATE_PATH}`)
+    )
+
+    await fixture.refresh()
+
+    expect(fixture.updateSessionState).not.toHaveBeenCalled()
+    expect($notifications.get()).toHaveLength(1)
+
+    const [notice] = $notifications.get()
+
+    expect.soft(notice?.id).toBe(NOTICE_ID)
+    expect.soft(notice?.kind).toBe('error')
+    expect.soft(notice?.message).toBe(en.desktop.historyReloadBody)
+    expect.soft(JSON.stringify(notice)).not.toContain(PRIVATE_PATH)
+    expect(notice?.action?.label).toBe(en.desktop.historyReloadAction)
+
+    notice?.action?.onClick()
+
+    expect($sessionResumeRequest.get()?.sessionId).toBe(ACTIVE_STORED_ID)
+  })
+
+  it('GC2: the next successful read of the chat on screen clears the notice', async () => {
+    const fixture = makeRefresh()
+
+    vi.mocked(getLatestSessionMessages).mockRejectedValueOnce(new Error('503: session store unavailable'))
+    await fixture.refresh()
+
+    expect($notifications.get().map(notice => notice.id)).toEqual([NOTICE_ID])
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValue(transcript('fresh from the database') as never)
+    await fixture.refresh()
+
+    expect($notifications.get()).toEqual([])
+  })
+
+  it('GC3 (NOT RED): a failed read for a chat that left the screen mid-read raises nothing', async () => {
+    const fixture = makeRefresh()
+
+    vi.mocked(getLatestSessionMessages).mockImplementation(async () => {
+      fixture.selectedStoredSessionIdRef.current = 'stored-elsewhere'
+
+      throw new Error('503: session store unavailable')
+    })
+
+    await fixture.refresh()
+
+    expect($notifications.get()).toEqual([])
+  })
+
+  it('GC4: a pool-slot wait timeout keeps its own copy and "Open Advanced Settings", with the reload beside it', async () => {
+    const fixture = makeRefresh()
+
+    const poolSlotTimeout = new Error(
+      `Error invoking remote method 'hermes:connection': Error: Local backend start for "research-alpha" timed out while waiting for a free slot. See /home/someone/.hermes/logs/pool.log`
+    )
+
+    expect(isLocalBackendSlotWaitTimeout(poolSlotTimeout)).toBe(true)
+    vi.mocked(getLatestSessionMessages).mockRejectedValue(poolSlotTimeout)
+
+    await fixture.refresh()
+
+    expect($notifications.get()).toHaveLength(1)
+
+    const [notice] = $notifications.get()
+
+    expect.soft(notice?.message).toBe(en.desktop.poolSlotTimeoutBody)
+    expect.soft(notice?.secondaryAction?.label).toBe(en.desktop.historyReloadAction)
+    expect.soft(JSON.stringify(notice)).not.toContain('research-alpha')
+    expect(notice?.action?.label).toBe(en.desktop.poolSlotTimeoutOpenSettings)
+
+    notice?.action?.onClick()
+
+    expect($poolLimitsSettingsRequest.get()).toBe(1)
   })
 })

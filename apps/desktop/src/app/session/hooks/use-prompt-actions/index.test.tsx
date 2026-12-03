@@ -5,10 +5,17 @@ import { useEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getSession } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { errorRecoveryPlan } from '@/lib/error-surface'
 import { $composerAttachments, $composerDraft, type ComposerAttachment, setComposerDraft } from '@/store/composer'
-import { $queuedPromptsBySession, getQueuedPrompts } from '@/store/composer-queue'
+import {
+  $queuedPromptsBySession,
+  enqueueQueuedPrompt,
+  getQueuedPrompts,
+  removeQueuedPrompt
+} from '@/store/composer-queue'
 import { requestGatewayForAgent } from '@/store/gateway'
 import { $goalsBySession, setSessionGoal } from '@/store/goals'
 import { $hudMode } from '@/store/hud'
@@ -27,11 +34,13 @@ import {
   setSessions
 } from '@/store/session'
 import { dropSessionState, publishSessionState } from '@/store/session-states'
+import { $gatewayRestarting } from '@/store/system-actions'
 import { $wakeWord, resetWakeWordState } from '@/store/wake-word'
 import type { SessionInfo } from '@/types/hermes'
 
 import { clearSingleFlightSessionResumeState } from './single-flight-resume'
 import { SESSION_COMPRESS_TIMEOUT_MS } from './slash'
+import { createQueueHandBack } from './submit'
 import type { SubmitTextOptions } from './utils'
 
 import { uploadComposerAttachment, usePromptActions } from '.'
@@ -4257,7 +4266,10 @@ describe('usePromptActions sleep/wake session recovery', () => {
 
     expect(await handle!.submitText('do not fork me')).toBe(false)
     expect(busyRef.current).toBe(false)
-    expect($messages.get()).toEqual([])
+    // The send never reached the database, so it fails visibly (S8 item 3, B4):
+    // the user's bubble stays with an error after it, instead of vanishing.
+    expect($messages.get().map(message => message.role)).toEqual(['user', 'assistant'])
+    expect($messages.get()[1]?.error).toBeTruthy()
     expect(resumeStoredSession).toHaveBeenCalledWith(STORED_SESSION_ID)
     expect(createBackendSessionForSend).not.toHaveBeenCalled()
     expect(requestGateway).not.toHaveBeenCalledWith('prompt.submit', expect.anything(), expect.anything())
@@ -5972,5 +5984,465 @@ describe('usePromptActions live-owner refusal (#106217)', () => {
     expect(bubble?.errorSurface).toEqual({ layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false })
     // Not a stale-runtime symptom: no resume/re-mint attempt hides the refusal.
     expect(requestGateway.mock.calls.map(c => c[0])).toEqual(['prompt.submit'])
+  })
+})
+
+describe('usePromptActions session-switch retarget (S8 item 2)', () => {
+  const STORED_A = 'stored-retarget-a'
+  const STORED_B = 'stored-retarget-b'
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    setSessions(() => [])
+    $queuedPromptsBySession.set({})
+  })
+
+  it('hands a send the user moved away from to its own chat queue instead of abandoning it', async () => {
+    let releaseResume: () => void = () => {}
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: STORED_A }
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'session.resume') {
+        await new Promise<void>(resolve => {
+          releaseResume = resolve
+        })
+
+        // The user moves to chat B while chat A is still resuming.
+        selectedStoredSessionIdRef.current = STORED_B
+
+        return { session_id: 'rt-retarget-a' } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={STORED_A}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    const submitting = handle!.submitText('typed in A, then moved to B', { composerScope: STORED_A })
+    await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
+    releaseResume()
+
+    // Not abandoned: queued on A, the chat it was typed in, for the drain to deliver there with every guard.
+    expect(await submitting).toBe(true)
+    expect(getQueuedPrompts(STORED_A).map(entry => entry.text)).toEqual(['typed in A, then moved to B'])
+    expect(getQueuedPrompts(STORED_B)).toEqual([])
+    // One delivery path only: nothing was submitted from here.
+    expect(calls.some(c => c.method === 'prompt.submit')).toBe(false)
+  })
+
+  it('never hands off a send whose submit may already have reached the gateway (no double send)', async () => {
+    let releaseResume: () => void = () => {}
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: STORED_A }
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      // The submit times out: it may or may not have landed.
+      if (method === 'prompt.submit') {
+        throw new Error('request timed out: prompt.submit')
+      }
+
+      if (method === 'session.resume') {
+        await new Promise<void>(resolve => {
+          releaseResume = resolve
+        })
+        selectedStoredSessionIdRef.current = STORED_B
+
+        return { session_id: 'rt-retarget-b' } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={STORED_A}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    const submitting = handle!.submitText('may already have landed', { composerScope: STORED_A })
+    await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
+    releaseResume()
+
+    expect(await submitting).toBe(false)
+    expect(calls.filter(c => c.method === 'prompt.submit')).toHaveLength(1)
+    expect($queuedPromptsBySession.get()).toEqual({})
+  })
+
+  it('keeps failing closed when the composer and the target disagree: nothing is queued anywhere', async () => {
+    const calls: string[] = []
+
+    const requestGateway = vi.fn(async (method: string) => {
+      calls.push(method)
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={STORED_A}
+      />
+    )
+
+    expect(await handle!.submitText('typed while B was on screen', { composerScope: STORED_B })).toBe(false)
+    expect(calls).not.toContain('prompt.submit')
+    expect($queuedPromptsBySession.get()).toEqual({})
+  })
+})
+
+describe('usePromptActions visible send failures (S8 items 3 and 4)', () => {
+  const STORED_V = 'stored-visible-failure'
+
+  const userBubbles = () => $messages.get().filter(message => message.role === 'user')
+
+  const errorBubbles = () =>
+    $messages.get().filter(message => message.role === 'assistant' && typeof message.error === 'string')
+
+  beforeEach(() => {
+    setMessages([])
+    $gatewayRestarting.set(false)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    setMessages([])
+    $gatewayRestarting.set(false)
+    setSessions(() => [])
+  })
+
+  it('keeps the bubble and leaves a durable error with Retry when the new chat cannot be created', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        createBackendSessionForSend={async () => {
+          throw new Error('backend offline')
+        }}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={null}
+      />
+    )
+
+    expect(await handle!.submitText('first words of a new chat')).toBe(false)
+    expect(JSON.stringify(userBubbles())).toContain('first words of a new chat')
+    expect(errorBubbles()).toHaveLength(1)
+    // Generic copy only: backend error text can carry private paths (S8 fix, finding 8).
+    expect(errorBubbles()[0]?.error).toBe(translateNow('desktop.sessionUnavailable'))
+    expect(errorBubbles()[0]?.error).not.toContain('backend offline')
+    expect(errorRecoveryPlan(errorBubbles()[0]?.errorSurface).retry).toBe(true)
+  })
+
+  it('leaves a visible error, not a vanished send, when the chat cannot be resumed because its history is unreadable (5000)', async () => {
+    const calls: string[] = []
+
+    const requestGateway = vi.fn(async (method: string) => {
+      calls.push(method)
+
+      if (method === 'session.resume') {
+        throw new JsonRpcGatewayError('session history could not be read: /home/someone/.hermes/state.db is locked', {
+          code: 5000
+        })
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        storedSessionId={STORED_V}
+      />
+    )
+
+    expect(await handle!.submitText('words for a chat whose history is unreadable')).toBe(false)
+    expect(calls).not.toContain('prompt.submit')
+    expect(JSON.stringify(userBubbles())).toContain('words for a chat whose history is unreadable')
+    expect(errorBubbles()).toHaveLength(1)
+    // Generic copy only: the backend's 5000 detail names a private path (S8 fix, finding 8).
+    expect(errorBubbles()[0]?.error).toBe(translateNow('desktop.sessionUnavailable'))
+    expect(errorBubbles()[0]?.error).not.toContain('/home/someone')
+    expect(errorRecoveryPlan(errorBubbles()[0]?.errorSurface).retry).toBe(true)
+  })
+
+  it('says the backend is restarting, with the statusbar label, when a send fails during a restart', async () => {
+    $gatewayRestarting.set(true)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        throw new Error('gateway connection closed')
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        storedSessionId={STORED_V}
+      />
+    )
+
+    expect(await handle!.submitText('sent while the backend restarts')).toBe(false)
+    expect(errorBubbles()).toHaveLength(1)
+    expect(errorBubbles()[0]?.error).toContain(translateNow('shell.statusbar.gatewayRestarting'))
+  })
+})
+
+describe('usePromptActions retarget keeps send order (S8 fix, retarget order)', () => {
+  const STORED_A = 'stored-order-a'
+  const STORED_B = 'stored-order-b'
+  const pause = () => new Promise(resolve => setTimeout(resolve, 5))
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    setSessions(() => [])
+    $queuedPromptsBySession.set({})
+  })
+
+  it('keeps a retargeted send ahead of what was queued after it, and behind what was queued before it', async () => {
+    let releaseResume: () => void = () => {}
+    const calls: string[] = []
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: STORED_A }
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+
+    const requestGateway = vi.fn(async (method: string) => {
+      calls.push(method)
+
+      if (method === 'session.resume') {
+        await new Promise<void>(resolve => {
+          releaseResume = resolve
+        })
+
+        // The user moves to chat B while chat A is still resuming M1.
+        selectedStoredSessionIdRef.current = STORED_B
+
+        return { session_id: 'rt-order-a' } as never
+      }
+
+      return {} as never
+    })
+
+    enqueueQueuedPrompt(STORED_A, { attachments: [], text: 'queued before M1' })
+    await pause()
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={STORED_A}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    const submitting = handle!.submitText('M1', { composerScope: STORED_A })
+    await waitFor(() => expect(calls).toContain('session.resume'))
+    await pause()
+
+    // While M1 is still resuming, the user queues M2 into the same chat.
+    enqueueQueuedPrompt(STORED_A, { attachments: [], text: 'M2 queued after M1' })
+    releaseResume()
+
+    expect(await submitting).toBe(true)
+    // The drain takes the head first: M1 must come out before M2, never after it.
+    expect(getQueuedPrompts(STORED_A).map(entry => entry.text)).toEqual([
+      'queued before M1',
+      'M1',
+      'M2 queued after M1'
+    ])
+    expect(calls).not.toContain('prompt.submit')
+  })
+})
+
+describe('usePromptActions restarting label on the prompt.submit failure bubble (S8 fix, NIT 7a)', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    $gatewayRestarting.set(false)
+  })
+
+  it('says the backend is restarting when prompt.submit itself fails during a restart', async () => {
+    $gatewayRestarting.set(true)
+
+    const seeds: Record<string, unknown>[] = []
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'prompt.submit') {
+        throw new Error('connection reset')
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={s => seeds.push(s)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+
+    expect(await handle!.submitText('sent as the backend restarts')).toBe(false)
+
+    const messages = (seeds.at(-1)?.messages ?? []) as { error?: string }[]
+
+    expect(
+      messages.some(
+        message =>
+          typeof message.error === 'string' && message.error.includes(translateNow('shell.statusbar.gatewayRestarting'))
+      )
+    ).toBe(true)
+  })
+})
+
+describe('usePromptActions retarget never merges two sends (S8 dedup)', () => {
+  const STORED_A = 'stored-dedup-a'
+  const STORED_B = 'stored-dedup-b'
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    setSessions(() => [])
+    $queuedPromptsBySession.set({})
+    clearSingleFlightSessionResumeState()
+  })
+
+  it('keeps two distinct sends with identical text in the same millisecond as two queued sends', async () => {
+    // Both sends are stamped with the same millisecond.
+    vi.spyOn(Date, 'now').mockReturnValue(1_765_000_000_000)
+
+    let releaseResume: () => void = () => {}
+    const calls: string[] = []
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: STORED_A }
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const busyRef: MutableRefObject<boolean> = { current: false }
+
+    const requestGateway = vi.fn(async (method: string) => {
+      calls.push(method)
+
+      if (method === 'session.resume') {
+        await new Promise<void>(resolve => {
+          releaseResume = resolve
+        })
+
+        // The user moves to chat B while chat A is still resuming this send.
+        selectedStoredSessionIdRef.current = STORED_B
+
+        return { session_id: 'rt-dedup-a' } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        busyRef={busyRef}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={STORED_A}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    for (const attempt of [1, 2]) {
+      // Each send starts in chat A, idle, and resumes it from scratch. (The first send's drift abort leaves the busy
+      // flag of the view it walked away from; coming back to chat A finds it idle.)
+      busyRef.current = false
+      selectedStoredSessionIdRef.current = STORED_A
+      clearSingleFlightSessionResumeState()
+
+      const submitting = handle!.submitText('same words', { composerScope: STORED_A })
+      await waitFor(() => expect(calls.filter(method => method === 'session.resume')).toHaveLength(attempt))
+      releaseResume()
+
+      expect(await submitting).toBe(true)
+    }
+
+    // Two sends were handed back, so two are queued: neither was lost to the other's text and time.
+    expect(getQueuedPrompts(STORED_A).map(entry => entry.text)).toEqual(['same words', 'same words'])
+    expect(calls).not.toContain('prompt.submit')
+  })
+})
+
+describe('createQueueHandBack: one send, one queued entry (S8 dedup)', () => {
+  const KEY = 'stored-handback'
+
+  afterEach(() => {
+    $queuedPromptsBySession.set({})
+  })
+
+  it('hands the same send back at most once, and never re-queues it after the drain took it', () => {
+    const handBack = createQueueHandBack(KEY, { attachments: [], queuedAt: 2_000, text: 'once' })
+
+    expect(handBack()).toBe(true)
+    expect(handBack()).toBe(true)
+    expect(getQueuedPrompts(KEY).map(entry => entry.text)).toEqual(['once'])
+
+    // The drain delivers and removes it. A late repeat must not queue it again: that would send it twice.
+    removeQueuedPrompt(KEY, getQueuedPrompts(KEY)[0]!.id)
+
+    expect(handBack()).toBe(true)
+    expect(getQueuedPrompts(KEY)).toEqual([])
+  })
+
+  it('gives two distinct sends their own entries, even with the same text and millisecond', () => {
+    expect(createQueueHandBack(KEY, { attachments: [], queuedAt: 2_000, text: 'same' })()).toBe(true)
+    expect(createQueueHandBack(KEY, { attachments: [], queuedAt: 2_000, text: 'same' })()).toBe(true)
+    expect(getQueuedPrompts(KEY).map(entry => entry.text)).toEqual(['same', 'same'])
   })
 })

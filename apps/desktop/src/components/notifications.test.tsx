@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
 import { $notifications, clearNotifications, notify, notifyError } from '@/store/notifications'
 import { $poolLimitsSettingsRequest } from '@/store/pool-limits'
+import { deferred } from '@/test/deferred'
 import { stubResizeObserver } from '@/test/jsdom'
 
 import { NotificationStack, toastTitleClassName } from './notifications'
@@ -104,5 +105,114 @@ describe('toast titles', () => {
     )
 
     expect($notifications.get()[0]?.action).toBeUndefined()
+  })
+})
+
+describe('toast retry', () => {
+  beforeEach(() => {
+    clearNotifications()
+  })
+
+  afterEach(() => {
+    cleanup()
+    clearNotifications()
+  })
+
+  // A retry that fails fast shows the failure again under the same id while
+  // the dismissed toast is still leaving, as the chat resume's history-reload
+  // notice does (S8 G3).
+  it('keeps an error toast clickable when its retry fails and re-shows it while it is still leaving', async () => {
+    const failure = deferred()
+    let retries = 0
+
+    const showFailure = (message: string) =>
+      notify({
+        id: 'retry-notice',
+        kind: 'error',
+        title: 'Resume failed',
+        message,
+        action: {
+          label: 'Retry',
+          onClick: () => {
+            retries += 1
+            void failure.promise.then(() => showFailure('Still failing'))
+          }
+        }
+      })
+
+    showFailure('First failure')
+
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <NotificationStack />
+      </I18nProvider>
+    )
+
+    const card = screen.getByRole('alert').closest<HTMLElement>('[data-stack-key]')!
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    // The click dismissed the toast, and its card is still leaving.
+    expect($notifications.get()).toEqual([])
+    expect(card.hasAttribute('inert')).toBe(true)
+
+    await act(async () => {
+      failure.resolve()
+    })
+    await waitFor(() => expect(screen.getByText('Still failing')).toBeTruthy())
+
+    expect(screen.getByRole('alert').closest('[data-stack-key]')).toBe(card)
+    expect.soft(card.getAttribute('data-stack-busy')).toBe('false')
+    expect.soft(card.hasAttribute('inert')).toBe(false)
+    expect.soft((screen.getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(false)
+    expect
+      .soft((screen.getByRole('button', { name: 'Dismiss notification' }) as HTMLButtonElement).disabled)
+      .toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(retries).toBe(2)
+
+    // That retry fails at once too (the deferred has settled), so its re-notify
+    // lands inside act.
+    await act(() => failure.promise)
+  })
+
+  it('lets a re-shown toast be dismissed for good', async () => {
+    const failure = deferred()
+
+    const showFailure = (message: string) =>
+      notify({
+        id: 'retry-notice',
+        kind: 'error',
+        title: 'Resume failed',
+        message,
+        action: { label: 'Retry', onClick: () => void failure.promise.then(() => showFailure('Still failing')) }
+      })
+
+    showFailure('First failure')
+
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <NotificationStack />
+      </I18nProvider>
+    )
+
+    const card = screen.getByRole('alert').closest<HTMLElement>('[data-stack-key]')!
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    await act(async () => {
+      failure.resolve()
+    })
+    await waitFor(() => expect(screen.getByText('Still failing')).toBeTruthy())
+
+    expect(screen.getByRole('alert').closest('[data-stack-key]')).toBe(card)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }))
+
+    expect($notifications.get()).toEqual([])
+    expect(card.hasAttribute('inert')).toBe(true)
+    await waitFor(() => expect(screen.queryByText('Still failing')).toBeNull())
   })
 })

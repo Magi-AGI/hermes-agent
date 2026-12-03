@@ -3,6 +3,8 @@ Bodies are rebound onto server.py's globals at install (method_ctx.bind_module).
 
 from __future__ import annotations
 
+import threading
+
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
@@ -128,13 +130,82 @@ def _(rid, params, pdb, conn) -> dict:
         "branch": git_probe.branch(cwd)})
 
 
-def _non_workspace_dirs() -> set[str]:
+# ── Junk-path memos (B10/S4).
+#
+# `_is_repo_junk` / `_is_session_cwd_junk` run per repo AND per session, on every tree build,
+# for every open window. Unmemoized, each call cost 8 `os.path.realpath` calls: 6 to rebuild
+# the `_non_workspace_dirs` set (1 for `~`, 5 for its candidates), 1 for HERMES_HOME, and 1 for
+# the caller's own path, the only one that depends on the argument. On Windows each realpath
+# is a filesystem round-trip.
+#
+# Keys hold what varies inside one process: the home string (context-local, per profile) and,
+# for `_non_workspace_dirs`, the current root. On Windows `os.sep`, `/home` and `/Users` carry
+# no drive and resolve against the CURRENT drive, so a set resolved on C: must not answer on E:.
+# The filesystem cannot be keyed (a home junction/symlink re-pointed under the same string, a
+# home created after it was first resolved), so every entry expires `_JUNK_MEMO_TTL_S` after
+# its resolution began. A refresh costs at most 6 realpaths per key per TTL.
+
+_JUNK_MEMO_TTL_S = 5.0
+_junk_memo_lock = threading.Lock()
+_NON_WORKSPACE_DIRS_MEMO: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
+_HERMES_HOME_REAL_MEMO: dict[str, tuple[float, str]] = {}
+
+
+def _junk_memo(memo: dict, key, resolve):
+    """``resolve()``, reused from ``memo[key]`` while younger than ``_JUNK_MEMO_TTL_S``."""
+    now = time.monotonic()  # read BEFORE resolving, so an entry's age bounds its staleness
+    with _junk_memo_lock:
+        hit = memo.get(key)
+        if hit is not None and now - hit[0] < _JUNK_MEMO_TTL_S:
+            return hit[1]
+    value = resolve()  # outside the lock: filesystem round-trips
+    with _junk_memo_lock:
+        # Sweep on write, as `_list_repo_files` does: the TTL is only read on lookup, so a key
+        # nobody asks for again would otherwise stay pinned for the process lifetime.
+        for stale in [k for k, (ts, _v) in memo.items() if now - ts >= _JUNK_MEMO_TTL_S]:
+            del memo[stale]
+        memo[key] = (now, value)
+    return value
+
+
+def _non_workspace_dirs() -> frozenset[str]:
     """Never-a-workspace dirs: ``/``, the user's home, the dir homes live in, plus both POSIX
     spellings on every host (remote shells hand back Linux paths; promoting one mints a
-    catch-all project)."""
-    home = os.path.realpath(os.path.expanduser("~"))
-    candidates = (os.sep, home, os.path.dirname(home), "/home", "/Users")
-    return {os.path.normcase(os.path.realpath(path)) for path in candidates if path}
+    catch-all project).
+
+    Keyed on ``(~, current root)``. The drive-less candidates are resolved under the KEY's
+    root, so an entry matches its key even if another thread changes the cwd mid-resolution;
+    on POSIX the root is ``/`` and the candidates are unchanged. A frozenset, so a caller
+    cannot mutate the shared memo.
+    """
+    home_raw = os.path.expanduser("~")
+    root = os.path.abspath(os.sep)  # string operation, no filesystem round-trip
+
+    def resolve() -> frozenset[str]:
+        home = os.path.realpath(home_raw)
+        candidates = (root, home, os.path.dirname(home),
+                      os.path.join(root, "home"), os.path.join(root, "Users"))
+        return frozenset(os.path.normcase(os.path.realpath(path)) for path in candidates if path)
+    return _junk_memo(_NON_WORKSPACE_DIRS_MEMO, (home_raw, root), resolve)
+
+
+def _hermes_home_real() -> str:
+    """``realpath`` of the active Hermes home, memoized per home string (TTL-bounded).
+
+    Keyed on the string ``get_hermes_home()`` returns, never cached outright: that value is
+    context-local (``HERMES_HOME``, or the per-context override profile-scoped RPCs set), so an
+    unconditional cache would leak one profile's home into another's classification.
+    """
+    from hermes_constants import get_hermes_home
+    raw = str(get_hermes_home())
+    return _junk_memo(_HERMES_HOME_REAL_MEMO, raw, lambda: os.path.realpath(raw))
+
+
+def _invalidate_junk_memos() -> None:
+    """Drop both junk-path memos. For tests; in production entries expire on the TTL."""
+    with _junk_memo_lock:
+        _NON_WORKSPACE_DIRS_MEMO.clear()
+        _HERMES_HOME_REAL_MEMO.clear()
 
 
 def _is_repo_junk(root: str) -> bool:
@@ -142,9 +213,8 @@ def _is_repo_junk(root: str) -> bool:
     HERMES_HOME. User-created projects pointing there are still honored."""
     if not root:
         return True
-    from hermes_constants import get_hermes_home
     real = os.path.realpath(root)
-    hermes_home = os.path.realpath(str(get_hermes_home()))
+    hermes_home = _hermes_home_real()
     return (
         os.path.normcase(real) in _non_workspace_dirs()
         or real == hermes_home
@@ -156,9 +226,8 @@ def _is_session_cwd_junk(cwd: str) -> bool:
     intentional prose/data workspace, so only HERMES_HOME itself is excluded here."""
     if not cwd:
         return True
-    from hermes_constants import get_hermes_home
     real = os.path.normcase(os.path.realpath(cwd))
-    hermes_home = os.path.normcase(os.path.realpath(str(get_hermes_home())))
+    hermes_home = os.path.normcase(_hermes_home_real())
     return real in _non_workspace_dirs() or real == hermes_home
 
 

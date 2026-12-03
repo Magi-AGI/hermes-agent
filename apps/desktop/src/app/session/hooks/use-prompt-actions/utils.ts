@@ -6,6 +6,7 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { type CommandsCatalogLike, filterDesktopCommandsCatalog } from '@/lib/desktop-slash-commands'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import type { ComposerAttachment } from '@/store/composer'
+import { $gatewayRestarting } from '@/store/system-actions'
 
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 
@@ -41,6 +42,13 @@ export function isProviderSetupError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error)
 
   return isProviderSetupErrorMessage(message)
+}
+
+/** A backend restart is not an outage (S2 fix-ask 4, Q1): an error raised
+ *  while one runs says so, with the statusbar's own "restarting…" label, read
+ *  from the existing restart state, instead of reading as a dead gateway. */
+export function withRestartingLabel(message: string): string {
+  return $gatewayRestarting.get() ? `${message} (${translateNow('shell.statusbar.gatewayRestarting')})` : message
 }
 
 export function inlineErrorMessage(error: unknown, fallback: string): string {

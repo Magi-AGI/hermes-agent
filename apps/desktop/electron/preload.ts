@@ -522,6 +522,8 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     return () => ipcRenderer.removeListener('hermes:window:reopen-halted', listener)
   },
   resumeReopenSessionWindows: () => ipcRenderer.invoke('hermes:window:resumeReopenSessionWindows'),
+  // S3: reopen work an earlier run left unfinished (read-only; never resumes it).
+  getPendingSessionReopen: () => ipcRenderer.invoke('hermes:window:pendingSessionReopen'),
   onWindowStateChanged: callback => {
     const listener = (_event, payload) => callback(payload)
     ipcRenderer.on('hermes:window-state-changed', listener)
@@ -603,6 +605,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   getBootstrapState: () => ipcRenderer.invoke('hermes:bootstrap:get'),
   continueBootstrapLocal: () => ipcRenderer.invoke('hermes:bootstrap:continue-local'),
   recycleBackend: profile => ipcRenderer.invoke('hermes:backend:recycle', profile),
+  restartBackend: () => ipcRenderer.invoke('hermes:backend:restart'),
   resetBootstrap: (request?: { retry?: boolean }) => ipcRenderer.invoke('hermes:bootstrap:reset', request),
   repairBootstrap: () => ipcRenderer.invoke('hermes:bootstrap:repair'),
   cancelBootstrap: () => ipcRenderer.invoke('hermes:bootstrap:cancel'),
@@ -616,6 +619,14 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   relaunchApp: () => ipcRenderer.invoke('hermes:app:relaunch'),
   getMachineProfile: () => ipcRenderer.invoke('hermes:machine:profile'),
   getRemoteDisplayReason: () => ipcRenderer.invoke('hermes:get-remote-display-reason'),
+  // S5: host commit pressure, read by main (electron/host-commit-pressure.ts). Read-only: no action rides on it.
+  getHostCommitPressure: () => ipcRenderer.invoke('hermes:host-commit-pressure:get'),
+  onHostCommitPressure: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('hermes:host-commit-pressure', listener)
+
+    return () => ipcRenderer.removeListener('hermes:host-commit-pressure', listener)
+  },
   uninstall: {
     summary: () => ipcRenderer.invoke('hermes:uninstall:summary'),
     run: mode => ipcRenderer.invoke('hermes:uninstall:run', { mode })

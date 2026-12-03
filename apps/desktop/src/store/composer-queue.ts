@@ -127,7 +127,20 @@ export const getQueuedPrompts = (key: string | null | undefined): QueuedPromptEn
 
 export const enqueueQueuedPrompt = (
   key: string | null | undefined,
-  payload: { text: string; attachments: ComposerAttachment[]; displayText?: string; displayKind?: 'hidden' }
+  payload: {
+    text: string
+    attachments: ComposerAttachment[]
+    displayText?: string
+    displayKind?: 'hidden'
+    /** When the prompt was originally sent, for a send handed back to its
+     *  queue (a session-switch retarget). It goes in by that time — behind
+     *  entries queued before it, ahead of those queued after, which the drain
+     *  takes from the head. Every call inserts its own entry: two sends can
+     *  share text and a millisecond, so identity is never guessed from content.
+     *  A caller that must not insert twice keeps the id it got back (submit.ts
+     *  createQueueHandBack). Omitted, the prompt joins the tail as before. */
+    queuedAt?: number
+  }
 ): null | QueuedPromptEntry => {
   const sid = sidOf(key)
 
@@ -135,16 +148,21 @@ export const enqueueQueuedPrompt = (
     return null
   }
 
+  const queue = queueFor(sid)
+  const originalAt = payload.queuedAt
+
   const entry: QueuedPromptEntry = {
     id: nextId(),
     text: payload.text,
     ...(payload.displayText ? { displayText: payload.displayText } : {}),
     ...(payload.displayKind ? { displayKind: payload.displayKind } : {}),
     attachments: cloneAttachments(payload.attachments),
-    queuedAt: Date.now()
+    queuedAt: originalAt ?? Date.now()
   }
 
-  writeSession(sid, [...queueFor(sid), entry])
+  const later = originalAt === undefined ? -1 : queue.findIndex(e => e.queuedAt > originalAt)
+
+  writeSession(sid, later < 0 ? [...queue, entry] : [...queue.slice(0, later), entry, ...queue.slice(later)])
   // Queueing a new prompt is fresh intent to keep the conversation moving —
   // a park from an earlier Stop must not hold this (or the entries ahead of
   // it) back.
@@ -341,6 +359,9 @@ export const isQueueParked = (key: string | null | undefined): boolean => {
 
 /** Inputs to {@link shouldAutoDrain}. */
 export interface AutoDrainInput {
+  /** Delegated children of this session are still queued or running. Their
+   *  completion reaches the parent as a new turn, so a send fired now races it. */
+  awaitingDelegation?: boolean
   isBusy: boolean
   /** The user explicitly halted this session's queue (Stop / Esc). */
   parked?: boolean
@@ -363,9 +384,15 @@ export interface AutoDrainInput {
  * resumes, sends, edits, or deletes them. Interrupts that exist to reach the
  * queue faster (send-now-while-busy) never park, so they keep draining through
  * this same gate.
+ *
+ * `awaitingDelegation` holds the queue the way `isBusy` does — as state, never
+ * an edge. The parent turn has settled, but children it delegated still run,
+ * and their completion arrives as a new turn (an async delegation's result).
+ * A queued send fired into that gap races the completion turn; held, it drains
+ * after that turn, on the same idle re-check.
  */
-export const shouldAutoDrain = ({ isBusy, parked, queueLength }: AutoDrainInput): boolean =>
-  !isBusy && !parked && queueLength > 0
+export const shouldAutoDrain = ({ awaitingDelegation, isBusy, parked, queueLength }: AutoDrainInput): boolean =>
+  !isBusy && !awaitingDelegation && !parked && queueLength > 0
 
 /** Auto-drain attempts for one entry before we stop retrying and toast. The
  * entry stays queued for a manual send; a remount/reconnect resets the count. */

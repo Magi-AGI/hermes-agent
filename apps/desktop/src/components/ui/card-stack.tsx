@@ -170,6 +170,38 @@ function StackCard({
     [x, y]
   )
 
+  // AnimatePresence reuses an exiting card when its key comes back before the
+  // exit ends (a toast re-notified under the same id while it departs). The
+  // consumer has shown it again, so it is live: release the departure latch
+  // and return the surface, as a failed commit does. A commit that is still
+  // running keeps the latch until it settles, so a second press cannot start a
+  // second commit; the card is released then if it is still shown. While the
+  // card is present or exiting, the latch holds as before.
+  const wasPresent = useRef(present)
+  const cameBack = useRef(false)
+  const committing = useRef(false)
+  const [settled, setSettled] = useState(0)
+
+  useLayoutEffect(() => {
+    if (!present) {
+      cameBack.current = false
+    } else if (!wasPresent.current) {
+      cameBack.current = true
+    }
+
+    wasPresent.current = present
+
+    if (!cameBack.current || !locked.current || committing.current) {
+      return
+    }
+
+    cameBack.current = false
+    locked.current = false
+    setBusy(false)
+    animate(x, 0, reduced ? { duration: 0 } : RETURN)
+    animate(y, 0, { duration: reduced ? 0 : 0.12 })
+  }, [present, reduced, settled, x, y])
+
   const action: CardStackAction = {
     active,
     busy,
@@ -179,6 +211,7 @@ function StackCard({
       }
 
       locked.current = true
+      cameBack.current = false
       setBusy(true)
       setDragging(false)
 
@@ -186,13 +219,24 @@ function StackCard({
         // Immediate press feedback. Removal drives the shared keyed exit and
         // promotion together; a slow or failed reply never leaves a blank pile.
         animate(y, reduced ? 0 : 1, { duration: 0.08 })
-        await commit()
+        const reply = commit()
+        committing.current = reply !== undefined
+        await reply
       } catch (error) {
+        committing.current = false
         locked.current = false
         setBusy(false)
         animate(x, 0, reduced ? { duration: 0 } : RETURN)
         animate(y, 0, { duration: reduced ? 0 : 0.12 })
         throw error
+      }
+
+      committing.current = false
+
+      // Shown again while the commit ran: the next render decides, once it can
+      // see whether the commit's own removal took the card away again.
+      if (cameBack.current) {
+        setSettled(count => count + 1)
       }
     }
   }

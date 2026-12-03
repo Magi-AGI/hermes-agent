@@ -30,8 +30,11 @@
  * one re-probe interval to genuine-dead detection; it removes the mid-turn
  * teardown entirely for busy-but-healthy backends.
  *
- * Pure and Electron-free so the streak boundaries are assertable directly
- * (mirroring gateway-liveness usage in use-gateway-boot).
+ * What the probe sends matters as much as how its failures are counted; both
+ * sockets send the same one (probeGatewayLiveness, below).
+ *
+ * Electron-free so both halves are assertable directly: the streak policy is
+ * pure, and the probe needs only an object with `request`.
  */
 
 /** Ping budget for a liveness probe (primary and secondary sockets share it). */
@@ -85,4 +88,30 @@ export function decideLivenessForceClose(input: LivenessForceCloseInput): Livene
   return workingSessionCount > 0
     ? { close: true, reason: 'failure-streak-exhausted' }
     : { close: true, reason: 'no-in-flight-work' }
+}
+
+/** Anything that sends one JSON-RPC request under a deadline. */
+export interface LivenessProbeTarget {
+  request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>
+}
+
+/**
+ * One liveness probe: a single `gateway.ping` bounded by
+ * LIVENESS_PROBE_TIMEOUT_MS, with no fallback to the plain `ping` method.
+ *
+ * The backend's WebSocket reader answers `gateway.ping` itself, before any
+ * dispatch (tui_gateway/ws.py). A plain `ping` goes to the ingress worker
+ * pool that every connection shares, so while other windows' requests hold
+ * all of its workers it waits past the budget and a live backend reads as
+ * dead: the probe force-closes a healthy socket, and mid-turn that
+ * orphan-reaps the turn. This removes that false failure and no other: the
+ * probe still goes unanswered while this connection's reader waits on its
+ * own request, or while the backend's event loop is stalled.
+ *
+ * It fails with the request channel's own errors: a plain Error on timeout,
+ * and a JsonRpcGatewayError with code -32601 from a backend that predates
+ * `gateway.ping`, which both callers treat as alive.
+ */
+export function probeGatewayLiveness(target: LivenessProbeTarget): Promise<unknown> {
+  return target.request('gateway.ping', {}, LIVENESS_PROBE_TIMEOUT_MS)
 }
