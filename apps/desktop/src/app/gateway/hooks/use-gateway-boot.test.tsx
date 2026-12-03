@@ -109,10 +109,15 @@ class FakeWebSocket {
   // the request (the half-open-socket simulation — connection looks OPEN but
   // every RPC hangs until its per-call timeout); 'method-not-found' answers
   // the JSON-RPC error a PRE-ping backend returns (a healthy, version-skewed
-  // response that must NOT trigger a reconnect).
-  static pingMode: 'pong' | 'silent' | 'method-not-found' = 'pong'
+  // response that must NOT trigger a reconnect); 'heartbeat-only' answers the
+  // `gateway.ping` heartbeat, which the server's socket reader replies to
+  // without a request worker, but never a dispatched `ping` (no worker free).
+  // Every mode except 'heartbeat-only' treats `ping` and `gateway.ping` alike.
+  static pingMode: 'pong' | 'silent' | 'method-not-found' | 'heartbeat-only' = 'pong'
 
   readyState = 0
+  // Method of every frame the client sent, so a test can prove a probe went out.
+  sentMethods: string[] = []
   private listeners: Record<string, Set<Listener>> = {}
 
   constructor(public url: string) {
@@ -159,15 +164,24 @@ class FakeWebSocket {
       return
     }
 
-    if (frame.method !== 'ping') {
+    if (typeof frame.method === 'string') {
+      this.sentMethods.push(frame.method)
+    }
+
+    const heartbeat = frame.method === 'gateway.ping'
+
+    if (frame.method !== 'ping' && !heartbeat) {
       return
     }
 
-    if (FakeWebSocket.pingMode === 'pong') {
+    const mode = FakeWebSocket.pingMode
+
+    if (mode === 'pong' || (mode === 'heartbeat-only' && heartbeat)) {
+      // `gateway.ping` gets the reply tui_gateway/ws.py sends from the socket reader.
       this.emit('message', {
-        data: JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { pong: true } })
+        data: JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: heartbeat ? { ok: true } : { pong: true } })
       })
-    } else if (FakeWebSocket.pingMode === 'method-not-found') {
+    } else if (mode === 'method-not-found') {
       this.emit('message', {
         data: JSON.stringify({
           jsonrpc: '2.0',
@@ -176,7 +190,8 @@ class FakeWebSocket {
         })
       })
     }
-    // 'silent': swallow — a healthy socket answers, a half-open one never does.
+    // 'silent': swallow both — a healthy socket answers, a half-open one never
+    // does. 'heartbeat-only': swallow a dispatched `ping` that never gets a worker.
   }
 
   private emit(type: string, ev: unknown) {
@@ -2442,6 +2457,40 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
       await vi.advanceTimersByTimeAsync(5_100)
     })
 
+    expect(FakeWebSocket.instances.length).toBe(socketCountBefore)
+    expect($gatewayState.get()).toBe('open')
+  })
+
+  // Track 2 item 2.1, fault (a): the backend's socket reader answers the
+  // `gateway.ping` heartbeat without a request worker, while a dispatched `ping`
+  // waits for a worker that is never free (the server side is pinned by
+  // tests/tui_gateway/test_ws_heartbeat_under_ingress_saturation.py). Focus
+  // probes the open primary socket with nothing in flight, so a probe that waits
+  // on a worker times out and force-closes a healthy socket. The original socket
+  // must survive instead.
+  it('focus probe: a backend answering only the heartbeat keeps the original socket', async () => {
+    render(<Harness />)
+    await flushAsync()
+    expect($gatewayState.get()).toBe('open')
+    const socketCountBefore = FakeWebSocket.instances.length
+    const original = FakeWebSocket.instances[socketCountBefore - 1]
+    const framesBefore = original.sentMethods.length
+
+    FakeWebSocket.pingMode = 'heartbeat-only'
+
+    act(() => window.dispatchEvent(new Event('focus')))
+    // Past the 5 s probe budget, so the probe cannot still be pending…
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_100)
+    })
+    // …and past the backoff, where a torn-down socket's redial would fire.
+    await advanceBackoff()
+
+    // Not a no-op pass: focus really sent a liveness probe on the original socket.
+    const probes = original.sentMethods.slice(framesBefore).filter(m => m === 'ping' || m === 'gateway.ping')
+    expect(probes.length).toBeGreaterThan(0)
+
+    expect(original.readyState).toBe(FakeWebSocket.OPEN)
     expect(FakeWebSocket.instances.length).toBe(socketCountBefore)
     expect($gatewayState.get()).toBe('open')
   })

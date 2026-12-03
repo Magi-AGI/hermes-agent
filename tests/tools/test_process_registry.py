@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import pytest
+from contextlib import suppress
 from unittest.mock import MagicMock, patch
 
 from tools.environments.local_env_policy import _HERMES_PROVIDER_ENV_FORCE_PREFIX
@@ -3244,3 +3245,989 @@ def test_model_not_found_notice_absent_when_fallback_chain_configured(monkeypatc
     text = _format_async(evt)
     assert text.count("SUBAGENT MODEL REJECTED") == 1
     assert "No fallback chain is configured" not in text
+
+
+# ---------------------------------------------------------------------------
+# Track 1 (S1 + Q3) red-first coverage — items 1.1 and 1.2.
+#
+# 1.1: every status/stop path queues behind one wedged holder of ``_lock``
+#      because the registry lock is a bare ``threading.Lock()`` with no
+#      ``acquire(timeout=...)`` anywhere in the module.
+# 1.2: ``_prune_if_needed`` closes a finished session's Popen pipes WHILE
+#      HOLDING ``_lock``, so a grandchild that still owns the pipe write end
+#      turns the next unrelated spawn into a global registry wedge. Driven
+#      through a NEW SPAWN (``_track_started``), deliberately NOT through
+#      ``kill_process`` — the kill path releases the lock before releasing
+#      handles and would pass against today's code, proving nothing.
+# ---------------------------------------------------------------------------
+
+_WEDGE_HOLD_SECONDS = 5.0
+_ANSWER_BUDGET_SECONDS = 1.0
+
+
+def _registry_lock_timeout_type():
+    """The typed timeout 1.1 must introduce, or None while it does not exist."""
+    import tools.process_registry as _pr
+
+    for name in ("RegistryLockTimeout", "ProcessRegistryLockTimeout", "LockTimeout"):
+        candidate = getattr(_pr, name, None)
+        if isinstance(candidate, type) and issubclass(candidate, BaseException):
+            return candidate
+    return None
+
+
+class TestRegistryLockTimeout:
+    """1.1 — a status scan must not inherit a wedged holder's stall."""
+
+    def test_list_sessions_bounds_its_wait_on_a_wedged_lock_holder(self, registry):
+        timeout_type = _registry_lock_timeout_type()
+        started = threading.Event()
+        release = threading.Event()
+
+        def _holder():
+            with registry._lock:
+                started.set()
+                release.wait(_WEDGE_HOLD_SECONDS)
+
+        holder = threading.Thread(target=_holder, daemon=True, name="wedged-lock-holder")
+        holder.start()
+        try:
+            assert started.wait(2.0), "helper thread never acquired the registry lock"
+            begun = time.monotonic()
+            try:
+                registry.list_sessions()
+                raised = None
+            except BaseException as exc:  # noqa: BLE001 — the typed timeout is the point
+                raised = exc
+            elapsed = time.monotonic() - begun
+        finally:
+            release.set()
+            holder.join(timeout=_WEDGE_HOLD_SECONDS + 2.0)
+
+        assert elapsed < _ANSWER_BUDGET_SECONDS, (
+            f"list_sessions() queued behind the wedged holder for {elapsed:.2f}s "
+            f"(budget {_ANSWER_BUDGET_SECONDS}s): the registry lock is acquired without a timeout"
+        )
+        assert timeout_type is not None, (
+            "no typed registry lock-timeout exception exists in tools.process_registry"
+        )
+        if raised is not None:
+            assert isinstance(raised, timeout_type), (
+                f"expected the typed lock timeout, got {type(raised).__name__}: {raised}"
+            )
+
+    def test_running_owned_by_bounds_its_wait_on_a_wedged_lock_holder(self, registry):
+        started = threading.Event()
+        release = threading.Event()
+
+        def _holder():
+            with registry._lock:
+                started.set()
+                release.wait(_WEDGE_HOLD_SECONDS)
+
+        holder = threading.Thread(target=_holder, daemon=True, name="wedged-lock-holder-2")
+        holder.start()
+        try:
+            assert started.wait(2.0), "helper thread never acquired the registry lock"
+            begun = time.monotonic()
+            with suppress(BaseException):
+                registry.running_owned_by("sa-0-does-not-exist")
+            elapsed = time.monotonic() - begun
+        finally:
+            release.set()
+            holder.join(timeout=_WEDGE_HOLD_SECONDS + 2.0)
+
+        assert elapsed < _ANSWER_BUDGET_SECONDS, (
+            f"running_owned_by() queued behind the wedged holder for {elapsed:.2f}s "
+            f"(budget {_ANSWER_BUDGET_SECONDS}s)"
+        )
+
+
+@pytest.mark.windows_only
+class TestPrunePathPipeWedge:
+    """1.2 — the prune path must not close pipes while holding ``_lock``."""
+
+    def test_new_spawn_pruning_a_pipe_holding_finished_session_does_not_wedge_queries(
+        self, registry, tmp_path
+    ):
+        # A nested shell whose GRANDCHILD inherits the capture pipe and outlives
+        # it: the direct child exits, the reader stays blocked in read(), and the
+        # pipe write end is still held. (No socket is bound — a sleeping
+        # grandchild reproduces the held-write-end condition exactly, and binding
+        # a listening port is a gated surface for this lane.)
+        holder_seconds = 25
+        nested = (
+            f"{shlex.quote(sys.executable)} -c "
+            f"{shlex.quote(f'import time; time.sleep({holder_seconds})')} &"
+        )
+        victim = registry.spawn_local(nested, cwd=str(tmp_path), task_id="t-wedge")
+        trailing = []
+        try:
+            # Let the direct child exit while the grandchild keeps the pipe open.
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline and victim.process is not None \
+                    and victim.process.poll() is None:
+                time.sleep(0.1)
+
+            # Age the session past the TTL and park it in _finished, the exact
+            # state _prune_if_needed drops (same shape as test_prune_expired_finished).
+            victim.started_at = time.time() - FINISHED_TTL_SECONDS - 60
+            with registry._lock:
+                registry._running.pop(victim.id, None)
+                registry._finished[victim.id] = victim
+
+            # Drive the prune through a NEW SPAWN (_track_started -> _prune_if_needed
+            # under _lock), on a side thread because that is the call this defect wedges.
+            spawned = threading.Event()
+
+            def _unrelated_spawn():
+                try:
+                    trailing.append(
+                        registry.spawn_local("echo prune-trigger", cwd=str(tmp_path), task_id="t-trigger")
+                    )
+                finally:
+                    spawned.set()
+
+            trigger = threading.Thread(target=_unrelated_spawn, daemon=True, name="prune-trigger-spawn")
+            trigger.start()
+            time.sleep(0.5)  # let the spawn reach _prune_if_needed and take _lock
+
+            begun = time.monotonic()
+            with suppress(BaseException):
+                registry.list_sessions()
+            elapsed = time.monotonic() - begun
+
+            assert elapsed < _ANSWER_BUDGET_SECONDS, (
+                f"list_sessions() took {elapsed:.2f}s (budget {_ANSWER_BUDGET_SECONDS}s) while an "
+                "unrelated spawn pruned a finished session whose grandchild still holds the pipe: "
+                "_prune_if_needed closed the Popen pipes under _lock and blocked on the in-flight read"
+            )
+            assert spawned.wait(_ANSWER_BUDGET_SECONDS * 3), (
+                "the unrelated spawn itself never completed — the prune-path close is still wedged under _lock"
+            )
+        finally:
+            for session in [victim, *trailing]:
+                if session is not None:
+                    with suppress(Exception):
+                        registry.kill_process(session.id, source="test-cleanup")
+
+
+# ---------------------------------------------------------------------------
+# Track 1 finding A-P1-8 — red-first coverage for the two-phase finish split.
+#
+# ``_move_to_finished`` writes the durable receipt BETWEEN two critical sections
+# (tools/process_registry.py:1873-1888); base held one section around all of it.
+# The reader thread, kill_process() and exit reconciliation can all finish the
+# same session, so a second finisher can now run inside that gap. TestKillProcess
+# covers the SEQUENTIAL reader-then-kill order; these cover the overlapping ones.
+#
+# Finishers run on daemon threads and every wait is bounded, so a wedged finish
+# path fails the test instead of hanging the file.
+# ---------------------------------------------------------------------------
+
+# How long one finisher is held open so that another can overtake it. Kept under
+# the registry's 10 s mutation-lock budget: a finish path that serializes the two
+# on the lock must come out as an ordering here, not as a lock timeout.
+_FINISH_RACE_WINDOW_SECONDS = 3.0
+# Bound for every other wait: race window + lock budget + slack.
+_FINISH_DONE_SECONDS = 20.0
+
+
+def _start_finisher(fn, name):
+    """Start ``fn`` on a daemon thread; the returned dict receives its ``result`` or ``error``."""
+    outcome = {}
+
+    def _run():
+        try:
+            outcome["result"] = fn()
+        except BaseException as exc:  # noqa: BLE001 — asserted on by the test, not lost in the thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True, name=name)
+    thread.start()
+    return thread, outcome
+
+
+def _completions_queued_for(registry, session_id):
+    """Drain the completion queue; this session's completion notifications."""
+    events = []
+    while not registry.completion_queue.empty():
+        events.append(registry.completion_queue.get_nowait())
+    return [e for e in events if e.get("type") == "completion" and e.get("session_id") == session_id]
+
+
+class TestFinishPathRaces:
+    """A-P1-8 — overlapping finishers must not reorder, overwrite or strand a completion."""
+
+    def test_completion_event_never_precedes_the_durable_receipt(self, registry, monkeypatch):
+        # A-P1-8 / 8a ordering. Pins tools/process_registry.py:1873-1888 and :1919. A second finisher
+        # that arrives during the off-lock receipt write skips the write and sets the completion
+        # event, so a waiter can act on (or exit after) a completion that is not durable yet.
+        # Expected red: ``all(receipt_on_disk_at_event)`` — the list is [False, True].
+        import tools.process_registry as pr
+        from hermes_constants import get_hermes_home
+        from tools.process_registry_results import save_completed_result as real_save
+
+        session = _make_session(sid="proc_finish_order", output="done", exited=True, exit_code=0)
+        session.notify_on_complete = True
+        receipt = get_hermes_home() / "logs" / "process-results" / f"{session.id}.json"
+        receipt_on_disk_at_event = []
+
+        class _ReceiptProbingEvent(threading.Event):
+            def set(self):
+                receipt_on_disk_at_event.append(receipt.exists())
+                super().set()
+
+        session._completion_event = _ReceiptProbingEvent()
+        registry._running[session.id] = session
+        raced = threading.Event()
+        second = {}
+
+        def save_while_a_second_finisher_races(target):
+            if target is session and not raced.is_set():
+                raced.set()
+                second["thread"], second["outcome"] = _start_finisher(
+                    lambda: registry._move_to_finished(session), "second-finisher")
+                second["thread"].join(timeout=_FINISH_RACE_WINDOW_SECONDS)
+            real_save(target)
+
+        monkeypatch.setattr(pr, "save_completed_result", save_while_a_second_finisher_races)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+
+        first, first_outcome = _start_finisher(
+            lambda: registry._move_to_finished(session), "first-finisher")
+        first.join(timeout=_FINISH_DONE_SECONDS)
+        assert second, "harness: the first finisher never reached its receipt write"
+        second["thread"].join(timeout=_FINISH_DONE_SECONDS)
+        assert not first.is_alive() and not second["thread"].is_alive(), "a finisher never returned"
+        assert "error" not in first_outcome and "error" not in second["outcome"], (
+            first_outcome, second["outcome"])
+
+        assert receipt_on_disk_at_event, "no finisher ever set the completion event"
+        assert all(receipt_on_disk_at_event), (
+            "a completion event fired before the receipt was durable "
+            f"(receipt on disk at each set(): {receipt_on_disk_at_event})"
+        )
+        assert len(_completions_queued_for(registry, session.id)) == 1
+
+    def test_kill_receipt_survives_a_reader_write_that_lands_late(self, registry, monkeypatch):
+        # A-P1-8 / 8b durability. Pins tools/process_registry.py:1879-1882 and :2513-2514. The reader's
+        # "exited" receipt is written off-lock, so kill_process()'s corrective "killed" rewrite can
+        # land first and then be overwritten. Extends
+        # TestKillProcess::test_kill_receipt_rewritten_when_reader_finalises_first, which only covers
+        # the reader's write landing first. The signal seam is a fake PTY handle, not a fake host PID,
+        # so nothing here can ever address a real process.
+        # Expected red: ``reason == "killed"`` — the receipt on disk says "exited".
+        from hermes_constants import get_hermes_home
+        from tools import process_registry_results as results
+
+        session = _make_session(sid="proc_kill_overtakes_reader", command="sleep 999")
+        receipt = get_hermes_home() / "logs" / "process-results" / f"{session.id}.json"
+        real_write = results.atomic_json_write
+        reader_is_writing = threading.Event()
+        kill_receipt_landed = threading.Event()
+        landed = []
+        write_errors = []
+        reader = {}
+
+        def write_with_a_slow_reader(path, data, **kwargs):
+            if data["id"] != session.id:
+                real_write(path, data, **kwargs)
+                return
+            if data["completion_reason"] == "exited":
+                reader_is_writing.set()
+                kill_receipt_landed.wait(_FINISH_RACE_WINDOW_SECONDS)
+            try:
+                real_write(path, data, **kwargs)
+            except OSError as exc:  # save_completed_result swallows it; a lost write would fake a pass
+                write_errors.append(exc)
+                raise
+            landed.append(data["completion_reason"])
+            if data["completion_reason"] == "killed":
+                kill_receipt_landed.set()
+
+        class _PtyWhoseReaderFinishesDuringTheSignal:
+            def terminate(self, force=False):
+                reader["thread"], reader["outcome"] = _start_finisher(
+                    lambda: registry._finish_exited(session, 0), "reader")
+                reader_is_writing.wait(_FINISH_DONE_SECONDS)
+
+            def close(self):
+                pass
+
+        session._pty = _PtyWhoseReaderFinishesDuringTheSignal()
+        registry._running[session.id] = session
+        monkeypatch.setattr(results, "atomic_json_write", write_with_a_slow_reader)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+
+        killer, kill_outcome = _start_finisher(lambda: registry.kill_process(session.id), "killer")
+        killer.join(timeout=_FINISH_DONE_SECONDS)
+        assert reader_is_writing.is_set(), "harness: the reader never reached its receipt write"
+        reader["thread"].join(timeout=_FINISH_DONE_SECONDS)
+        assert not killer.is_alive() and not reader["thread"].is_alive(), "a finisher never returned"
+        assert "error" not in kill_outcome and "error" not in reader["outcome"], (
+            kill_outcome, reader["outcome"])
+        assert write_errors == [], f"harness: a receipt write failed: {write_errors}"
+        assert kill_outcome["result"]["status"] == "killed", kill_outcome
+
+        reason = json.loads(receipt.read_text(encoding="utf-8"))["completion_reason"]
+        assert reason == "killed", (
+            f"the caller was told 'killed' but the durable receipt says {reason!r} "
+            f"(receipt writes landed in order {landed})"
+        )
+
+    def test_finish_retried_after_a_lock_timeout_is_not_stranded(self, registry, monkeypatch):
+        # A-P1-8 / 8c strand. Pins tools/process_registry.py:1874-1877 and :1884-1888. When the second
+        # acquisition times out, the ``_finishing`` claim is never cleared: every later finish sees the
+        # move as already claimed, so the session stays in ``_running`` and never notifies.
+        # Expected red: ``session.id not in registry._running``.
+        timeout_type = _registry_lock_timeout_type() or RuntimeError
+        session = _make_session(sid="proc_finish_strand", output="done", exited=True, exit_code=0)
+        session.notify_on_complete = True
+        registry._running[session.id] = session
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        real_lock = registry._lock
+
+        class _SecondAcquireTimesOut:
+            """The registry lock, except that a wedged holder outlasts its second acquisition."""
+
+            acquisitions = 0
+
+            def acquire(self, blocking=True, timeout=-1):
+                self.acquisitions += 1
+                return self.acquisitions != 2 and real_lock.acquire(blocking, timeout)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                if not self.acquire():
+                    raise timeout_type("injected: the second acquisition timed out")
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+                return False
+
+        registry._lock = _SecondAcquireTimesOut()
+        first, first_outcome = _start_finisher(
+            lambda: registry._move_to_finished(session), "timed-out-finisher")
+        first.join(timeout=_FINISH_DONE_SECONDS)
+        registry._lock = real_lock
+        assert not first.is_alive(), "the first finish never returned"
+        error = first_outcome.get("error")
+        assert error is None or isinstance(error, timeout_type), f"unexpected finish failure: {error!r}"
+
+        retry, retry_outcome = _start_finisher(
+            lambda: registry._move_to_finished(session), "retrying-finisher")
+        retry.join(timeout=_FINISH_DONE_SECONDS)
+        assert not retry.is_alive() and "error" not in retry_outcome, retry_outcome
+
+        assert session.id in registry._finished
+        assert session.id not in registry._running, (
+            "the session is stranded in _running: the first finish ended with "
+            f"{error!r} and left it claimed, so the retry could not complete it"
+        )
+        assert len(_completions_queued_for(registry, session.id)) == 1
+
+
+# ---------------------------------------------------------------------------
+# AGY round-3 notes on the A-P1-8 fix (NONBLK3-01, NONBLK3-02) — red-first.
+#
+# Both repairs co-land with A-P1-7's finish-path slice, which is not written; these
+# tests only pin what is missing until it is. Nothing here can reach a real process:
+# no session carries a PID, and every signal and liveness seam is a fake. Every wait
+# ends on an Event the test sets or on the shortened budget below, and is bounded.
+# ---------------------------------------------------------------------------
+
+# Finish-lock budget for these tests; production is REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS, 10 s.
+# No ordering depends on it — the stalled finisher is released by an Event — so it only sets what
+# an expiring wait costs: two of them, half a second in all.
+_NOTE_FINISH_BUDGET_SECONDS = 0.25
+
+
+class TestFinishNoteCoLanding:
+    """A finish that loses its turn, or fails in it, must not lose the outcome or the completion."""
+
+    def test_kill_that_times_out_behind_a_stalled_reader_write_stays_on_record(
+        self, registry, monkeypatch, caplog
+    ):
+        # NONBLK3-01. Pins tools/process_registry.py:2506-2527. The kill marks the session killed
+        # (:2510-2513) and its completion consumed (:2508-2509), then loses both finish-lock waits
+        # (:2519 via :1877, then :2520) to a reader stalled in its receipt write (:1887,
+        # process_registry_results.py:63). The generic handler (:2526-2527) returns "error" and logs
+        # nothing; the reader's write then lands as "exited" and nothing corrects it.
+        # Budget: 0.25 s, patched before the session is built because the ``_finish_lock``
+        # default_factory (:663-665) reads it at construction. The reader is held until the kill has
+        # returned, so both waits expire on any host.
+        # The checkpoint is deliberately not asserted: it has no outcome field (:695-699) and skips
+        # exited sessions (process_registry_checkpoint.py:24-25).
+        # Expected red: ``observed == {...}`` — receipt "exited", completion consumed, no warning.
+        # One assertion, so one run shows all three.
+        import logging
+
+        import tools.process_registry as pr
+        from hermes_constants import get_hermes_home
+        from tools import process_registry_results as results
+
+        monkeypatch.setattr(pr, "REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS", _NOTE_FINISH_BUDGET_SECONDS)
+        caplog.set_level(logging.WARNING, logger="tools.process_registry")
+        session = _make_session(sid="proc_note01_stalled_reader", command="sleep 999")
+        assert session._finish_lock.default_timeout == _NOTE_FINISH_BUDGET_SECONDS, (
+            "harness: the shortened finish-lock budget did not reach the session")
+        receipt = get_hermes_home() / "logs" / "process-results" / f"{session.id}.json"
+        real_write = results.atomic_json_write
+        reader_is_writing = threading.Event()
+        kill_has_returned = threading.Event()
+        waits = {}
+        landed = []
+        write_errors = []
+        reader = {}
+
+        def write_with_a_stalled_reader(path, data, **kwargs):
+            if data["id"] != session.id:
+                real_write(path, data, **kwargs)
+                return
+            if data["completion_reason"] == "exited":
+                reader_is_writing.set()
+                waits["reader held"] = kill_has_returned.wait(_FINISH_DONE_SECONDS)
+            try:
+                real_write(path, data, **kwargs)
+            except OSError as exc:  # save_completed_result swallows it, and warns with the session id
+                write_errors.append(exc)
+                raise
+            landed.append(data["completion_reason"])
+
+        class _PtyWhoseReaderStallsInItsReceiptWrite:
+            def terminate(self, force=False):
+                reader["thread"], reader["outcome"] = _start_finisher(
+                    lambda: registry._finish_exited(session, 0), "stalled-reader")
+                waits["reader writing"] = reader_is_writing.wait(_FINISH_DONE_SECONDS)
+
+            def close(self):
+                pass
+
+        session._pty = _PtyWhoseReaderStallsInItsReceiptWrite()
+        registry._running[session.id] = session
+        monkeypatch.setattr(results, "atomic_json_write", write_with_a_stalled_reader)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        monkeypatch.setattr(registry, "_post_kill_survivors", lambda target: [])
+
+        killer, kill_outcome = _start_finisher(
+            lambda: registry.kill_process(session.id), "timed-out-kill")
+        try:
+            killer.join(timeout=_FINISH_DONE_SECONDS)
+            assert not killer.is_alive(), "harness: the kill never returned"
+            assert waits.get("reader writing"), "harness: the reader never reached its receipt write"
+            # The generic handler would turn a harness bug into an "error" too, so the cause is pinned:
+            # the kill got as far as :2512, and returned while the reader still held the finish lock.
+            result = kill_outcome.get("result") or {}
+            assert result.get("status") == "error" and session._finish_lock.locked(), (
+                f"harness: the kill did not fail behind the reader's finish lock: {kill_outcome}")
+            assert session.completion_reason == "killed", (
+                f"harness: the kill failed before it recorded its outcome: {kill_outcome}")
+
+            kill_has_returned.set()
+            reader["thread"].join(timeout=_FINISH_DONE_SECONDS)
+            assert not reader["thread"].is_alive(), "harness: the reader never returned"
+            assert "error" not in reader["outcome"], f"harness: the reader failed: {reader['outcome']}"
+            assert waits.get("reader held"), "harness: the reader was not held until the kill returned"
+            assert write_errors == [], f"harness: a receipt write failed: {write_errors}"
+
+            observed = {
+                "receipt": json.loads(receipt.read_text(encoding="utf-8"))["completion_reason"],
+                "completion_consumed": registry.is_completion_consumed(session.id),
+                # Level and session id only, as in the existing kill warning (:2494-2496); no wording.
+                "warning_names_session": any(
+                    record.levelno >= logging.WARNING and session.id in record.getMessage()
+                    for record in caplog.records),
+            }
+            assert observed == {
+                "receipt": "killed", "completion_consumed": False, "warning_names_session": True,
+            }, f"the kill returned {result} and left this behind (receipt writes landed: {landed})"
+        finally:
+            kill_has_returned.set()
+            killer.join(timeout=_FINISH_DONE_SECONDS)
+            if reader:
+                reader["thread"].join(timeout=_FINISH_DONE_SECONDS)
+            registry._running.pop(session.id, None)
+            registry._finished.pop(session.id, None)
+
+    @pytest.mark.parametrize("call_site", ["_refresh_detached_session", "_reconcile_local_exit"])
+    def test_next_query_completes_a_finish_that_failed_while_a_query_skipped(
+        self, registry, monkeypatch, call_site
+    ):
+        # NONBLK3-02. Pins tools/process_registry.py:1181 and :2309. A status query that finds a
+        # finisher at work skips (:1877-1878). That skip is correct P18 behaviour and must stay —
+        # queries must not wait; this test asserts the missing retry, not the skip. When the finisher
+        # then fails at its commit (:1888) the session stays in _running with no notification (:1923)
+        # and no event (:1924). ``exited`` is already set, so :1170 and :2274 stop every later query,
+        # although :1870-1871 promises that the next finisher completes it.
+        # The finisher makes the same blocking call as the reader (:1858) and a kill (:2519, :2574).
+        # At :1181 only a kill can be that finisher: a second query stops at :1177, and a recovered
+        # session has no reader.
+        # Injected: RegistryLockTimeout at the commit, not an OSError, which save_completed_result
+        # swallows (process_registry_results.py:65-67).
+        # Budget: the commit's 10 s wait is an Event, released once the query has skipped; the
+        # finish-lock budget is 0.25 s should a query ever wait.
+        # Expected red: ``observed == {...}`` — event unset, 0 notifications, still in _running.
+        import tools.process_registry as pr
+
+        class _ExitedChild:  # for :2309 — an exited local child; not a process
+            pid = stdout = stderr = stdin = None
+
+            def poll(self):
+                return 0
+
+        timeout_type = _registry_lock_timeout_type()
+        monkeypatch.setattr(pr, "REGISTRY_MUTATION_LOCK_TIMEOUT_SECONDS", _NOTE_FINISH_BUDGET_SECONDS)
+        session = _make_session(sid=f"proc_note02{call_site}", output="done")
+        session.notify_on_complete = True
+        if call_site == "_refresh_detached_session":
+            # :1181 — a recovered session whose PID is no longer ours; no PID is ever set.
+            session.detached = True
+            monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
+        else:
+            session.process = _ExitedChild()
+
+        real_lock = registry._lock
+        real_move = registry._move_to_finished
+        finisher_at_commit = threading.Event()
+        query_has_skipped = threading.Event()
+        waits = {}
+        skips = []
+        finisher = {}
+        queries = []
+
+        class _FinisherCommitTimesOut:
+            """The registry lock, except that the failing finisher's second acquisition (its commit)
+            is still waiting while the query runs, and then times out."""
+
+            acquisitions = 0
+
+            def acquire(self, blocking=True, timeout=-1):
+                if threading.current_thread().name == "failing-finisher":
+                    self.acquisitions += 1
+                    if self.acquisitions == 2:
+                        finisher_at_commit.set()
+                        waits["finisher held"] = query_has_skipped.wait(_FINISH_DONE_SECONDS)
+                        return False
+                return real_lock.acquire(blocking, timeout)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                if not self.acquire():
+                    raise timeout_type("injected: the commit's registry-lock wait timed out")
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+                return False
+
+        def move_with_a_finisher_at_work(target, **kwargs):
+            if threading.current_thread().name == "skipping-query" and not finisher:
+                finisher["thread"], finisher["outcome"] = _start_finisher(
+                    lambda: real_move(session), "failing-finisher")
+                waits["finisher at commit"] = finisher_at_commit.wait(_FINISH_DONE_SECONDS)
+                skips.append(real_move(target, **kwargs))
+                return skips[-1]
+            return real_move(target, **kwargs)
+
+        registry._running[session.id] = session
+        registry._lock = _FinisherCommitTimesOut()
+        monkeypatch.setattr(registry, "_move_to_finished", move_with_a_finisher_at_work)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        try:
+            query, query_outcome = _start_finisher(lambda: registry.poll(session.id), "skipping-query")
+            queries.append(query)
+            query.join(timeout=_FINISH_DONE_SECONDS)
+            assert not query.is_alive() and "error" not in query_outcome, (
+                f"harness: the skipping query did not return cleanly: {query_outcome}")
+            assert waits.get("finisher at commit"), "harness: the finisher never reached its commit"
+            assert skips == [False], f"harness: the query did not skip at {call_site}: {skips}"
+
+            query_has_skipped.set()
+            finisher["thread"].join(timeout=_FINISH_DONE_SECONDS)
+            assert not finisher["thread"].is_alive(), "harness: the failing finisher never returned"
+            assert waits.get("finisher held"), "harness: the finisher was not held until the query skipped"
+            error = finisher["outcome"].get("error")
+            assert error is None or isinstance(error, timeout_type), f"harness: unexpected failure {error!r}"
+            registry._lock = real_lock
+
+            next_query, next_outcome = _start_finisher(lambda: registry.poll(session.id), "next-query")
+            queries.append(next_query)
+            next_query.join(timeout=_FINISH_DONE_SECONDS)
+            assert not next_query.is_alive() and "error" not in next_outcome, (
+                f"harness: the next query did not return cleanly: {next_outcome}")
+
+            observed = {
+                "event_set": session._completion_event.is_set(),
+                "notifications": len(_completions_queued_for(registry, session.id)),
+                "in_running": session.id in registry._running,
+            }
+            assert observed == {"event_set": True, "notifications": 1, "in_running": False}, (
+                f"nothing retried the finish that failed with {error!r}")
+        finally:
+            query_has_skipped.set()
+            for thread in [*queries, finisher.get("thread")]:
+                if thread is not None:
+                    thread.join(timeout=_FINISH_DONE_SECONDS)
+            registry._lock = real_lock
+            registry._running.pop(session.id, None)
+            registry._finished.pop(session.id, None)
+
+
+# ---------------------------------------------------------------------------
+# A-LOCK-1 — release-branch subset of the Phase 2 nodes, plus the MF-2 red (Phase 5).
+#
+# EXPECTED RED on this release base (MF-2 and MF-3 are deliberately not applied yet):
+#   TestQuerySurfacesStayBounded                 C1.2 x2 (MF-2), C1.3 (MF-3)
+#   TestRegistryLockNeverHeldAcrossThreadStart   C6.1 (MF-2)
+#   TestCommittedFinishAlwaysPublishes           MF-2, raise half
+# EXPECTED GREEN — GUARD, NOT A RED:
+#   TestB11NonEmptyRegistryBound                 C1.1
+# The other Phase 2 nodes (C2.1, C3.1, C3.2, C6.2, C5.4, C7.1, C7.2) stay in the WIP worktree only.
+# Line citations inside these nodes refer to the WIP source (tools/process_registry.py 2c13f8dc…),
+# not to this file's numbering.
+# ---------------------------------------------------------------------------
+
+_HELD = 3.0                  # longest an injected stall holds before it lets go by itself
+_BOUND = 2.0                 # window the call under test has to finish in while a stall or wedge holds;
+                             # shorter than _HELD, so a call still blocked at _BOUND is blocked by the stall
+
+
+class _ALockStream:
+    """A closable pipe stand-in that reads as EOF: closing it never blocks and never touches an OS handle."""
+
+    def __init__(self):
+        self.closed = False
+        self.buffer = _ALockEofBuffer()
+
+    def close(self):
+        self.closed = True
+
+
+class _ALockEofBuffer:
+    def read1(self, _n):
+        return b""
+
+
+class _ALockExitedChild:
+    """A local child that has already exited (poll() == 0) with its stdout at EOF.
+
+    Not a process: no PID, no Windows job (``end_command`` finds no ``_hermes_job``), no ``fileno()``.
+    """
+
+    pid = None
+    returncode = 0
+
+    def __init__(self):
+        self.stdout, self.stderr, self.stdin = _ALockStream(), None, None
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+def _alock_wedge(registry, name, hold=_FINISH_DONE_SECONDS):
+    """Hold ``registry._lock`` on a daemon thread until the returned release Event is set (at most ``hold``)."""
+    held, release = threading.Event(), threading.Event()
+
+    def _hold():
+        with registry._lock:
+            held.set()
+            release.wait(hold)
+
+    thread = threading.Thread(target=_hold, daemon=True, name=name)
+    thread.start()
+    return thread, held, release
+
+
+def _alock_stalling_thread_class(prefix, entered, release, notes, probe=None, stall_callers=()):
+    """A ``threading.Thread`` whose ``start()`` stalls (until ``release``, at most _HELD) when the new thread's
+    name starts with ``prefix`` or ``start()`` is called from a thread named in ``stall_callers``.
+
+    The stand-in for a bootstrap that never returns: ``Thread.start()`` waits for the new thread with no bound,
+    and one that dies in bootstrap under commit exhaustion strands the caller
+    (hermes_cli/_subprocess_compat.py:566-569). Build it BEFORE patching ``threading.Thread``.
+    """
+    real_thread = threading.Thread
+
+    class _ALockStallingThread(real_thread):
+        def start(self):
+            caller = threading.current_thread().name
+            if self.name.startswith(prefix) or caller in stall_callers:
+                notes.append({"thread": self.name, "caller": caller, "probe": probe() if probe else None})
+                entered.set()
+                release.wait(_HELD)
+            super().start()
+
+    return _ALockStallingThread
+
+
+def _alock_fake_reader(release, name):
+    """A live stand-in for a reader thread parked on a pipe: alive until ``release`` is set."""
+    thread = threading.Thread(target=release.wait, args=(_FINISH_DONE_SECONDS,), daemon=True, name=name)
+    thread.start()
+    return thread
+
+
+class TestQuerySurfacesStayBounded:
+    """EXPECTED RED — A-LOCK-1 item 1 (A-P1-6 / A-P1-7, A-BLK-05), criteria C1.2 and C1.3; M2. The B11 state
+    with a NON-EMPTY registry (02b:82, AGY-r1:72)."""
+
+    @pytest.mark.parametrize("query", ["poll", "has_any_active"])
+    def test_query_that_finishes_a_session_never_waits_on_a_thread_start(self, registry, monkeypatch, query):
+        # Pins the query-driven finish: [poll] _reconcile_local_exit -> _move_to_finished(blocking=False)
+        # (tools/process_registry.py:2369); [has_any_active] _any_running -> _refresh_detached_session retry
+        # (:1183-1185). Both commit, then _release_finished_handles (:1995) sees a live reader (:2028) and calls
+        # _defer_handle_release, whose Thread.start() (:2080-2081) runs ON THE QUERY THREAD and waits for bootstrap
+        # with no bound (hermes_cli/_subprocess_compat.py:566-569). The stall stands in for that start; it also
+        # catches any thread started from the query thread, so a renamed start cannot pass the node.
+        # Expected red: the query is still blocked when _BOUND expires.
+        reader_release, stall_entered, stall_release = threading.Event(), threading.Event(), threading.Event()
+        stalls = []
+        querier_name = f"alock-c12-{query}"
+        session = _make_session(sid=f"proc_alock_c12_{query}", output="done")
+        session.notify_on_complete = True
+        session.process = _ALockExitedChild()
+        fake_reader = _alock_fake_reader(reader_release, f"alock-c12-fake-reader-{query}")
+        session._reader_thread = fake_reader
+        if query == "has_any_active":
+            # A stranded finish: a finisher took the turn and failed, leaving it exited in _running.
+            session.exited, session.exit_code = True, 0
+            session._finish_started = True
+        registry._running[session.id] = session
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        stalling = _alock_stalling_thread_class(
+            "proc-handle-release-", stall_entered, stall_release, stalls, stall_callers=(querier_name,))
+        monkeypatch.setattr(threading, "Thread", stalling)
+        call = {"poll": lambda: registry.poll(session.id), "has_any_active": registry.has_any_active}[query]
+        querier = None
+        try:
+            assert fake_reader.is_alive(), "harness: the stand-in reader thread is not alive"
+            querier, outcome = _start_finisher(call, querier_name)
+            querier.join(timeout=_BOUND)
+            assert not querier.is_alive(), (
+                "a status query was still blocked in a handle-releaser Thread.start() "
+                f"(stall entered: {stall_entered.is_set()}; stalled starts: {stalls})")
+            assert "error" not in outcome, f"the status query raised: {outcome}"
+        finally:
+            stall_release.set()
+            reader_release.set()
+            if querier is not None:
+                querier.join(timeout=_FINISH_DONE_SECONDS)
+            fake_reader.join(timeout=_FINISH_DONE_SECONDS)
+            registry._running.pop(session.id, None)
+            registry._finished.pop(session.id, None)
+
+    def test_liveness_gate_answers_busy_when_a_refresh_fails(self, registry, monkeypatch):
+        # Pins _any_running (tools/process_registry.py:2810-2845): its refresh loop (:2837-2838) propagates any
+        # failure, though the gate's contract (:861-865, :2824-2827) is that it never raises, because
+        # gateway/run_shutdown.py:322 reads a raise as idle. The injected failure is the realistic one, the
+        # RuntimeError a query-driven finish's releaser start (:2080-2081) raises under thread exhaustion.
+        # Expected red: has_any_active() raises.
+        session = _make_session(sid="proc_alock_c13_running", command="sleep 999")
+        registry._running[session.id] = session
+
+        def _refresh_fails(target):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(registry, "_refresh_detached_session", _refresh_fails)
+        try:
+            try:
+                answer = registry.has_any_active()
+            except Exception as exc:  # noqa: BLE001 — the raise is the defect under test
+                raise AssertionError(f"has_any_active() raised instead of answering busy: {exc!r}") from exc
+            assert answer is True, f"has_any_active() answered {answer!r} for a running session whose refresh failed"
+        finally:
+            registry._running.pop(session.id, None)
+
+
+class TestRegistryLockNeverHeldAcrossThreadStart:
+    """EXPECTED RED — A-LOCK-1 item 6 (A-P2-11, AGY-NONBLK-04), criterion C6.1; M2. Its sibling C6.2 (the
+    reader start under the lock, pre-existing at HEAD) is deferred and stays in the WIP worktree only.
+
+    PLAN-02:266: the node is not driven through kill_process. C6.1 drives the prune through a new spawn
+    (spawn_via_env's failed-start prune).
+    """
+
+    @staticmethod
+    def _transfer(registry, other):
+        return _start_finisher(
+            lambda: registry.transfer_ownership(
+                other.id, from_owner="owner-a", to_owner="owner-b", to_task_id="t-b", to_session_key="k-b"),
+            "mutation")
+
+    def test_prune_releaser_start_does_not_hold_the_registry_lock(self, registry, monkeypatch):
+        # Pins _prune_if_needed (tools/process_registry.py:2965-3004), which its callers run under _lock
+        # (spawn_via_env :1615-1617; _track_started :1450-1451): dropping an aged session whose reader is alive
+        # calls _release_finished_handles (:2997-2998) -> _defer_handle_release, whose Thread.start()
+        # (:2080-2081) then runs with the registry lock held, so every mutation waits behind an unbounded start.
+        # Expected red: transfer_ownership is still waiting when _BOUND expires.
+        reader_release, progressed, stall_release = threading.Event(), threading.Event(), threading.Event()
+        stalls = []
+        aged = _make_session(
+            sid="proc_alock_c61_aged", exited=True, exit_code=0,
+            started_at=time.time() - FINISHED_TTL_SECONDS - 60)
+        aged.process = _ALockExitedChild()
+        fake_reader = _alock_fake_reader(reader_release, "alock-c61-fake-reader")
+        aged._reader_thread = fake_reader
+        registry._finished[aged.id] = aged
+        other = _make_session(sid="proc_alock_c61_other", command="sleep 999", task_id="t-a")
+        other.owner_task_id = "owner-a"
+        registry._running[other.id] = other
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        stalling = _alock_stalling_thread_class(
+            "proc-handle-release-", progressed, stall_release, stalls, probe=registry._lock.locked)
+        monkeypatch.setattr(threading, "Thread", stalling)
+
+        class _FailedStartEnv:
+            """A sandbox whose launch printed no PID: spawn_via_env's failed-start path, no process at all."""
+
+            def execute(self, command, timeout=None, **kwargs):
+                return {"output": "", "returncode": 1}
+
+            def get_temp_dir(self):
+                return "/tmp"
+
+        def _trigger():
+            try:
+                return registry.spawn_via_env(_FailedStartEnv(), "echo alock-c61")
+            finally:
+                progressed.set()
+
+        trigger = mutation = None
+        try:
+            assert fake_reader.is_alive(), "harness: the stand-in reader thread is not alive"
+            trigger, _trigger_outcome = _start_finisher(_trigger, "prune-trigger")
+            assert progressed.wait(_FINISH_DONE_SECONDS), (
+                "harness: the prune trigger neither reached a thread start nor returned")
+            mutation, mutation_outcome = self._transfer(registry, other)
+            mutation.join(timeout=_BOUND)
+            assert not mutation.is_alive(), (
+                "a registry mutation waited behind a handle-releaser Thread.start() held under the registry lock "
+                f"(stalled starts, with registry._lock.locked() at entry: {stalls})")
+            assert mutation_outcome.get("result") is other, f"the transfer did not complete: {mutation_outcome}"
+        finally:
+            stall_release.set()
+            reader_release.set()
+            for thread in (trigger, mutation, fake_reader):
+                if thread is not None:
+                    thread.join(timeout=_FINISH_DONE_SECONDS)
+            registry._running.pop(other.id, None)
+            registry._finished.pop(aged.id, None)
+
+
+class TestB11NonEmptyRegistryBound:
+    """EXPECTED GREEN — GUARD, NOT A RED. A-LOCK-1 item 1 (A-P1-6), criterion C1.1; M2.
+
+    Closes the 02b:82 / AGY-r1:72 gap: TestRegistryLockTimeout's two 1.1 nodes wedge an EMPTY registry; this one
+    wedges a NON-EMPTY registry in the B11 shape (one running session, one exited local child awaiting reconcile,
+    one stranded finish, one recovered session whose PID is gone). By reading, current source passes: the
+    query-driven finishes (tools/process_registry.py:1185, :1198, :2369) are non-blocking through
+    _finish_section(False) (:1964-1970). Acceptance packet §4 S2: the recorded A-P1-6 10 s wait-and-raise has NO
+    RED at current source, and a coordinator ruling is owed on whether the landed slices satisfy that remainder.
+    A-P1-6 stays OPEN. If this node ever fails, that is new red evidence to hand back, not a flake.
+    """
+
+    def test_queries_answer_within_budget_with_a_wedged_lock_and_a_non_empty_registry(self, registry, monkeypatch):
+        running = _make_session(sid="proc_alock_c11_running", command="sleep 999")
+        reconcile = _make_session(sid="proc_alock_c11_reconcile", output="done")
+        reconcile.process = _ALockExitedChild()
+        stranded = _make_session(sid="proc_alock_c11_stranded", output="done", exited=True, exit_code=0)
+        stranded._finish_started = True
+        recovered = _make_session(sid="proc_alock_c11_recovered", command="sleep 999")
+        recovered.detached = True  # recovered from a checkpoint; its PID stays None
+        sessions = (running, reconcile, stranded, recovered)
+        for session in sessions:
+            registry._running[session.id] = session
+        monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        wedger, wedge_held, wedge_release = _alock_wedge(registry, "alock-c11-wedge", hold=5.0)
+        elapsed, answers = {}, {}
+        try:
+            assert wedge_held.wait(_FINISH_DONE_SECONDS), "harness: the wedge never took the registry lock"
+            for name, call in (
+                ("list_sessions", registry.list_sessions),
+                ("poll", lambda: registry.poll(reconcile.id)),
+                ("has_any_active", registry.has_any_active),
+            ):
+                begun = time.monotonic()
+                answers[name] = call()
+                elapsed[name] = time.monotonic() - begun
+            assert wedger.is_alive(), "harness: the wedge let go before the queries finished"
+            slow = {name: round(seconds, 3) for name, seconds in elapsed.items() if seconds >= _ANSWER_BUDGET_SECONDS}
+            assert not slow, f"queries waited on the wedged registry lock past {_ANSWER_BUDGET_SECONDS}s: {slow}"
+            assert answers["has_any_active"] is True, "the liveness gate answered idle while the registry was wedged"
+        finally:
+            wedge_release.set()
+            wedger.join(timeout=_FINISH_DONE_SECONDS)
+            for session in sessions:
+                registry._running.pop(session.id, None)
+                registry._finished.pop(session.id, None)
+
+
+class TestCommittedFinishAlwaysPublishes:
+    """EXPECTED RED on the release base — A-LOCK-1 MF-2, raise half (Resolution §3.1). Authored red-first in
+    Phase 5 and not executed.
+
+    A finish commits the session out of ``_running``, then releases its handles, checkpoints, queues the
+    completion and sets the event. When a reader thread may be parked on the pipe, the handle release goes to a
+    new ``proc-handle-release-<id>`` thread whose ``Thread.start()`` is unguarded. Under thread exhaustion its
+    ``RuntimeError`` escapes between the commit and the publication: nothing is queued, the event is never set,
+    and the query retry cannot reach a session that has already left ``_running``.
+    """
+
+    def test_handle_release_start_failure_never_drops_a_committed_completion(self, registry, monkeypatch):
+        # Seam: a threading.Thread subclass whose start() raises the interpreter's own thread-exhaustion error
+        # for handle-release threads only; every other thread starts normally. Expected red: the finish raises
+        # after its commit and nothing is published. The oracle does not depend on how a fix avoids it (no
+        # releaser thread at all, or a releaser whose start failure is absorbed).
+        reader_release = threading.Event()
+        attempted = []
+        session = _make_session(sid="proc_alock_mf2_publish", output="done", exited=True, exit_code=0)
+        session.notify_on_complete = True
+        session.process = _ALockExitedChild()
+        fake_reader = _alock_fake_reader(reader_release, "alock-mf2-fake-reader")
+        session._reader_thread = fake_reader
+        registry._running[session.id] = session
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda *args, **kwargs: None)
+        real_thread = threading.Thread
+
+        class _ReleaserStartFails(real_thread):
+            def start(self):
+                if self.name.startswith("proc-handle-release-"):
+                    attempted.append(self.name)
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        monkeypatch.setattr(threading, "Thread", _ReleaserStartFails)
+        finisher = None
+        try:
+            assert fake_reader.is_alive(), "harness: the stand-in reader thread is not alive"
+            finisher, outcome = _start_finisher(lambda: registry._move_to_finished(session), "alock-mf2-finisher")
+            finisher.join(timeout=_BOUND)
+            assert not finisher.is_alive(), "harness: the finish neither returned nor raised within the bound"
+            assert session.id in registry._finished and session.id not in registry._running, (
+                "harness: the finish never committed the session")
+            queued = _completions_queued_for(registry, session.id)
+            published = session._completion_event.is_set()
+            assert len(queued) == 1 and published, (
+                "a finish that committed was never published because a handle-release thread failed to start "
+                f"(queued: {len(queued)}, event set: {published}, finish outcome: {outcome}, "
+                f"release starts attempted: {attempted})")
+        finally:
+            reader_release.set()
+            if finisher is not None:
+                finisher.join(timeout=_FINISH_DONE_SECONDS)
+            fake_reader.join(timeout=_FINISH_DONE_SECONDS)
+            registry._running.pop(session.id, None)
+            registry._finished.pop(session.id, None)

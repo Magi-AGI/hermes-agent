@@ -596,6 +596,24 @@ declare global {
       getBootstrapState: () => Promise<DesktopBootstrapState>
       continueBootstrapLocal: () => Promise<{ ok: boolean }>
       recycleBackend?: (profile?: null | string) => Promise<{ ok: boolean }>
+      /** Q7 "Restart Backend": main asks first, runs the restart and shows the outcome; resolves with what happened. */
+      restartBackend?: () => Promise<{
+        error?: string
+        kind:
+          | 'already-restarting'
+          | 'cancelled'
+          | 'not-ready'
+          | 'not-recorded'
+          | 'reopen-running'
+          | 'restarted'
+          | 'stop-failed'
+          | 'unsupported'
+        profile?: string
+        reason?: string
+        restored?: number
+        skipped?: string[]
+        total?: number
+      }>
       /** `retry`: the boot-failure overlay's Retry, superseded by a reset newer than this document. */
       resetBootstrap: (request?: { retry?: boolean }) => Promise<{ ok: boolean; performed?: boolean }>
       repairBootstrap: () => Promise<{ ok: boolean }>

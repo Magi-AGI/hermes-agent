@@ -1,7 +1,7 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { LIVENESS_REPROBE_DELAY_MS } from '@/lib/gateway-liveness-policy'
+import { LIVENESS_PROBE_TIMEOUT_MS, LIVENESS_REPROBE_DELAY_MS } from '@/lib/gateway-liveness-policy'
 
 // Connection lifecycle for registry-scoped secondary gateways:
 //
@@ -543,6 +543,56 @@ describe('reconnectSecondaryGateways', () => {
 
     expect(socket.close).toHaveBeenCalledOnce()
     expect(socket.connectionState).toBe('closed')
+  })
+
+  it('keeps a live-in-use secondary whose backend answers the heartbeat while no request worker is free', async () => {
+    // Track 2 item 2.1, fault (a): the backend's socket reader answers `gateway.ping` itself, while a
+    // dispatched `ping` waits for a request worker that never frees within the probe budget (the
+    // server side is pinned by tests/tui_gateway/test_ws_heartbeat_under_ingress_saturation.py).
+    // A probe that waits on a worker turns a busy-but-healthy backend into a closed socket; with a
+    // turn in flight that also orphan-reaps the turn. The original socket must survive instead.
+    configureGatewayRegistry({
+      onEvent: vi.fn(),
+      foregroundScopes: () => new Set(['conn:homelab::default']),
+      liveScopes: () => new Set(['conn:homelab::default'])
+    } as never)
+
+    const getConnectionFor = vi.fn(async ({ connectionId, profile }: { connectionId: string; profile: string }) =>
+      descriptorFor(connectionId, profile)
+    )
+
+    installDesktop({ getConnectionFor })
+
+    await ensureGatewayForAgent('homelab', 'default')
+    const socket = gatewayMocks.instances[0]
+    const dialsBefore = gatewayMocks.connect.mock.calls.length
+    expect(socket.connectionState).toBe('open')
+
+    vi.useFakeTimers()
+    // The server as the premise test shows it: the heartbeat is answered at once; anything
+    // dispatched times out the way the real channel does (apps/shared/src/json-rpc-channel.ts).
+    socket.request = vi.fn((method: string, _params: Record<string, unknown>, timeoutMs: number) =>
+      method === 'gateway.ping'
+        ? Promise.resolve({ ok: true })
+        : new Promise((_resolve, reject) => {
+            setTimeout(
+              () => reject(new Error(`request timed out after ${Math.round(timeoutMs / 1000)}s: ${method}`)),
+              timeoutMs
+            )
+          })
+    )
+
+    reconnectSecondaryGateways({ forceOpenSockets: true })
+    // Past the first probe's budget, the deferred re-probe, and the re-probe's budget.
+    await vi.advanceTimersByTimeAsync(LIVENESS_PROBE_TIMEOUT_MS + 100)
+    await vi.advanceTimersByTimeAsync(LIVENESS_REPROBE_DELAY_MS)
+    await vi.advanceTimersByTimeAsync(LIVENESS_PROBE_TIMEOUT_MS + 100)
+
+    // Not a no-op pass: the forced wake really probed this socket.
+    expect(socket.request).toHaveBeenCalled()
+    expect(socket.close).not.toHaveBeenCalled()
+    expect(socket.connectionState).toBe('open')
+    expect(gatewayMocks.connect.mock.calls.length).toBe(dialsBefore)
   })
 })
 

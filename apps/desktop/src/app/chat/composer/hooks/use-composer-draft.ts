@@ -55,6 +55,11 @@ import { useComposerScope } from '../scope'
 import type { ChatBarProps } from '../types'
 import { useComposerVisible } from '../visibility'
 
+/** The new chat (pre-session `__new__` scope) a composer is in; `storedKey` is set once that chat is re-homed. */
+export interface ComposerNewChat {
+  storedKey: string | null
+}
+
 interface UseComposerDraftArgs {
   activeQueueSessionKey: string | null
   focusKey: ChatBarProps['focusKey']
@@ -127,6 +132,9 @@ export function useComposerDraft({
   // session switch mid-flight files one session's draft under another's key
   // (#54527).
   const draftScopeRef = useRef(activeQueueSessionKey)
+  // One object per new chat, replaced on every entry into the pre-session scope (the swap effect below). A send or
+  // steer captured there keeps a reference, so only its own chat's re-homing can redirect its restore.
+  const newChatRef = useRef<ComposerNewChat>({ storedKey: null })
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
   const queueEditStateRef = useRef<QueueEditState | null>(queueEditRef.current)
@@ -464,8 +472,13 @@ export function useComposerDraft({
     // Keyed on the scope alone: the runtime id can land a resume later than
     // the route flips the scope, so it is not a usable signal here.
     if (!draftScopeRef.current && activeQueueSessionKey) {
-      adoptNewSessionDraft(activeQueueSessionKey)
+      // This composer's own new chat got its stored id: requests sent from it follow it there.
+      if (adoptNewSessionDraft(activeQueueSessionKey)) {
+        newChatRef.current.storedKey = activeQueueSessionKey
+      }
     } else if (!activeQueueSessionKey) {
+      // Entering the pre-session bucket starts a new chat. Requests from the previous one keep their own object.
+      newChatRef.current = { storedKey: null }
       // The reverse handoff: a session the user was typing into turned out
       // to be gone and the window dropped to a fresh draft (#111868). The
       // outgoing composer's cleanup has already stashed the live text under
@@ -567,6 +580,7 @@ export function useComposerDraft({
     isHelpHint,
     isSteerableText,
     loadIntoComposer,
+    newChatRef,
     requestMainFocus,
     sessionIdRef,
     setComposerText,

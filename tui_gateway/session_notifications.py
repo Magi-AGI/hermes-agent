@@ -1,10 +1,11 @@
-"""Per-session notification poller: kanban/loop/delegation events routed to the owning session,
+"""Shared notification pollers: kanban/loop/delegation events routed to the owning session,
 desktop UI wiring, HUD surface note. Bodies are rebound onto server.py's globals at install time
 (method_ctx.bind_module), so they reference server.py globals bare."""
 
 from __future__ import annotations
 
 import contextlib
+import threading
 
 from .method_ctx import bind_module
 
@@ -679,72 +680,125 @@ def _poll_bot_live_delivery_guarded(sid: str, session: dict, now: float) -> None
     session["_bot_poll_warn_suppressed"] = 0
 
 
+class _NotifEntry:
+    """One session the shared pollers serve: its retire signal plus the state a per-session poller thread kept in
+    locals (the UI dedup set, the 5 s cadence clocks)."""
+
+    __slots__ = ("sid", "session", "stop", "emitted", "last_bot", "last_loop", "last_kanban")
+
+    def __init__(self, sid: str, session: dict, stop: threading.Event) -> None:
+        self.sid, self.session, self.stop = sid, session, stop
+        self.emitted = session.setdefault("_notification_emitted", set())
+        self.last_bot = self.last_loop = self.last_kanban = 0.0
+
+    def retired(self) -> bool:
+        return self.stop.is_set() or bool(self.session.get("_finalized"))
+
+
+def _notif_run_cadence(entry: _NotifEntry, now: float) -> None:
+    """The session's idle-poll work, each part at most every 5 s; the caller holds the session's profile scope.
+    Each clock moves BEFORE its step runs, so a failing step waits its period instead of retrying hot."""
+    sid, session = entry.sid, entry.session
+    if now - entry.last_bot >= _BOT_DELIVERY_POLL_SECONDS:  # bot DM → live-owner delivery latency ≤ 5 s
+        entry.last_bot = now
+        _poll_bot_live_delivery_guarded(sid, session, now)
+    # /loop and /heartbeat wakeup drivers: fire a due tick for THIS session while idle (same claim-under-lock
+    # as kanban dispatch). An active non-parked /goal owns the idle boundary and defers the loop tick.
+    if now - entry.last_loop >= _LOOP_POLL_SECONDS:
+        entry.last_loop = now
+        for what, fire in (("loop wakeup", _maybe_fire_tui_loop_tick), ("heartbeat", _maybe_fire_tui_heartbeat_tick)):
+            try:
+                fire(sid, session)
+            except Exception as tick_exc:
+                _notif_log_failure(f"{what} poll failed", tick_exc)
+    if now - entry.last_kanban >= _KANBAN_POLL_SECONDS:  # the delivery path for platform="tui" rows (#59890)
+        entry.last_kanban = now
+        _notif_poll_kanban(sid, session)
+
+
+def _notif_mark_cadence_attempted(entry: _NotifEntry, now: float) -> None:
+    """Start every overdue clock: a session whose profile scope could not even be entered waits its period like
+    the rest instead of being retried on every pass."""
+    for clock, period in (("last_bot", _BOT_DELIVERY_POLL_SECONDS), ("last_loop", _LOOP_POLL_SECONDS),
+                          ("last_kanban", _KANBAN_POLL_SECONDS)):
+        if now - getattr(entry, clock) >= period:
+            setattr(entry, clock, now)
+
+
+def _notif_cadence_due(entry: _NotifEntry) -> float:
+    return min(entry.last_bot + _BOT_DELIVERY_POLL_SECONDS, entry.last_loop + _LOOP_POLL_SECONDS,
+               entry.last_kanban + _KANBAN_POLL_SECONDS)
+
+
+def _notif_take_ready(queue, first: dict) -> list:
+    """``first`` plus every event already queued behind it."""
+    ready = [first]
+    for _ in range(queue.qsize()):
+        try:
+            ready.append(queue.get_nowait())
+        except Exception:
+            break
+    return ready
+
+
+def _notif_handle_entry_events(entry: _NotifEntry, events: list, deferred) -> None:
+    """Ownership routing for one session's events (``_notif_handle_ready``); ``deferred`` is the shutdown drain."""
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import format_process_notification
+    _notif_handle_ready(entry.sid, entry.session, events, entry.emitted, process_registry,
+                        format_process_notification, deferred)
+
+
+def _notif_drain_retired(entry: _NotifEntry, queue) -> None:
+    """Shutdown drain: the retiring session's handler sees what is queued once more, so nothing it owns is lost;
+    foreign and orphaned-delegation events go back on the queue afterwards. The queue is process-wide, so the
+    snapshot holds other sessions' events too: it is handled one event at a time, and an event whose handling
+    raises goes back on the queue with every event not yet reached, so a failure here never costs another session
+    its events."""
+    ready, deferred = [], []
+    for _ in range(queue.qsize()):
+        try:
+            ready.append(queue.get_nowait())
+        except Exception:
+            break
+    pending = iter(ready)
+    try:
+        for evt in pending:
+            try:
+                _notif_handle_entry_events(entry, [evt], deferred)
+            except Exception as exc:
+                deferred.append(evt)
+                _notif_log_failure(f"notification shutdown drain failed (session {entry.sid})", exc)
+    finally:
+        for evt in (*deferred, *pending):
+            queue.put(evt)
+
+
 def _notification_poller_loop(stop_event: threading.Event, sid: str, session: dict) -> None:
     with _session_profile_runtime_scope(session):
         _notification_poller_scoped_loop(stop_event, sid, session)
 
 
 def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, session: dict) -> None:
-    """Daemon thread (started by _init_session()) that drains the process-global completion_queue for this session
-    (ownership routing: _notif_handle_event) and polls ``kanban_notify_subs`` every ``_KANBAN_POLL_SECONDS`` — the
-    delivery path for platform="tui" rows.
-
-    Also polls ``kanban_notify_subs`` every ``_KANBAN_POLL_SECONDS`` for this session's TUI kanban
-    subscriptions and delivers terminal task events the same way (status.update + agent turn) — the delivery
-    path tools/kanban_tools.py documents for platform="tui" rows (issue #59890).
-    """
+    """Serve ONE session on the calling thread with the same per-session steps the shared pollers run: the 5 s
+    cadence, the queue drain with ownership routing, the shutdown drain. Production sessions register with the
+    shared pollers (``_start_notification_poller``); tests and probes drive a single session through this."""
     from tools.process_registry import process_registry
-    from tools.process_registry_notifications import format_process_notification
     queue = process_registry.completion_queue
-    emitted = session.setdefault("_notification_emitted", set())
-    handle = lambda events, deferred: _notif_handle_ready(  # noqa: E731
-        sid, session, events, emitted, process_registry, format_process_notification, deferred)
-    last_kanban_poll = last_loop_poll = last_bot_poll = 0.0
-    while not stop_event.is_set() and not session.get("_finalized"):
-        now = time.monotonic()
-        if now - last_bot_poll >= _BOT_DELIVERY_POLL_SECONDS:  # bot DM → live-owner delivery latency ≤ 5 s
-            last_bot_poll = now
-            _poll_bot_live_delivery_guarded(sid, session, now)
-        # /loop and /heartbeat wakeup drivers: fire a due tick for THIS session while idle (same claim-under-lock
-        # as kanban dispatch). An active non-parked /goal owns the idle boundary and defers the loop tick.
-        if now - last_loop_poll >= _LOOP_POLL_SECONDS:
-            last_loop_poll = now
-            for what, fire in (("loop wakeup", _maybe_fire_tui_loop_tick), ("heartbeat", _maybe_fire_tui_heartbeat_tick)):
-                try:
-                    fire(sid, session)
-                except Exception as tick_exc:
-                    _notif_log_failure(f"{what} poll failed", tick_exc)
-        if now - last_kanban_poll >= _KANBAN_POLL_SECONDS:
-            last_kanban_poll = now
-            _notif_poll_kanban(sid, session)
+    entry = _NotifEntry(sid, session, stop_event)
+    while not entry.retired():
+        _notif_run_cadence(entry, time.monotonic())
         try:
             evt = queue.get(timeout=0.5)
         except Exception:
             continue
-        ready = [evt]
-        for _ in range(queue.qsize()):
-            try:
-                ready.append(queue.get_nowait())
-            except Exception:
-                break
         try:
-            handle(ready, None)
+            _notif_handle_entry_events(entry, _notif_take_ready(queue, evt), None)
         except Exception as exc:
-            # This thread is the session's only path to notifications, /loop, /heartbeat and its
-            # bot mailbox; one bad event must not end all four.
+            # The session's only path to notifications, /loop, /heartbeat and its bot mailbox; one bad
+            # event must not end all four.
             _notif_log_failure("notification dispatch failed", exc)
-    # Drain remaining events after the stop signal so nothing is lost on shutdown; foreign and orphaned-delegation
-    # events are handed back to the shared queue afterwards.
-    deferred: list = []
-    ready = []
-    for _ in range(queue.qsize()):
-        try:
-            ready.append(queue.get_nowait())
-        except Exception:
-            break
-    handle(ready, deferred)
-    for evt in deferred:
-        queue.put(evt)
+    _notif_drain_retired(entry, queue)
 
 
 def _async_delegation_display_metadata(evt: dict) -> dict:
@@ -791,18 +845,184 @@ def _wire_desktop_sinks() -> None:
             _desktop_ui_wired = True
 
 
-# (stop_event, thread) for every poller started in this process, pruned of dead threads on each spawn. Test teardowns
-# reap leaked pollers through it: an unjoined poller steals events off the process-global queue in a LATER test.
+# ── Shared pollers (S4).
+#
+# A thread per session woke every 0.5 s on the ONE process-wide completion_queue and kept its own 5 s cadence, so N
+# windows ran N threads and 2N timed wakeups/s before any event arrived. Two process-wide threads now serve every
+# registered session: ``events`` drains the queue and hands each event to the session whose ownership gate keeps it;
+# ``cadence`` runs each session's 5 s work. Each per-session step runs under THAT session's profile scope and inside
+# its own guard, so one session's failure is logged and skipped, never a stall or loss for the others. Both threads
+# exit once nothing is registered and the next registration starts them again.
+_notif_hub_lock = threading.Lock()
+_notif_entries: list = []
+_notif_hub_threads: dict = {}
+_notif_cadence_wake = threading.Event()
+
+# (stop_event, thread) per registered session and shared thread, pruned of dead threads and retired sessions on
+# every registration. Test teardowns reap through it: set every stop, then join the threads, which exit once empty.
 _notification_pollers: list = []
 
 
+def _notif_for_session(entry: _NotifEntry, what: str, step) -> bool:
+    """Run one per-session step under the session's own profile scope. A failure there (A's
+    ``RegistryLockTimeout`` from a wedged registry holder, a kanban DB error, a profile that cannot be scoped) is
+    logged for THIS session and reported False; the shared thread carries on with the others."""
+    try:
+        with _session_profile_runtime_scope(entry.session):
+            step()
+        return True
+    except Exception as exc:
+        _notif_log_failure(f"{what} (session {entry.sid})", exc)
+        return False
+
+
+def _notif_owner_rank(ui_sid: str, key: str, entry: _NotifEntry) -> int:
+    if ui_sid and entry.sid == ui_sid:
+        return 0
+    with contextlib.suppress(Exception):
+        if key and key in _notif_current_keys(entry.sid, entry.session):
+            return 1
+    return 2
+
+
+def _notif_pick_entry(evt: dict, entries: list):
+    """The registered session whose own ownership gate keeps ``evt``: where the per-session pollers'
+    requeue-until-the-owner-dequeues used to settle it. Likely owners (the event's UI tab, then a session-key match)
+    are asked first, so the usual cost is one gate. An ownerless or unowned event goes to the first session that
+    answers, whose handler delivers, requeues or drops it exactly as a per-session poller would have; None only when
+    no session's gate could be evaluated at all."""
+    ui_sid, key = str(evt.get("origin_ui_session_id") or ""), str(evt.get("session_key") or "")
+    answered = []
+    for entry in sorted(entries, key=lambda e: _notif_owner_rank(ui_sid, key, e)):
+        verdict: list = []
+        gate = lambda e=entry: verdict.append(_notification_event_belongs_elsewhere(e.sid, e.session, evt))  # noqa: E731
+        if _notif_for_session(entry, "notification routing failed", gate):
+            if not verdict[0]:
+                return entry
+            answered.append(entry)
+    return answered[0] if answered else None
+
+
+def _notif_release_slot(slot: str) -> None:
+    """Give up ``slot`` (caller holds ``_notif_hub_lock``) if this thread still owns it."""
+    if _notif_hub_threads.get(slot) is threading.current_thread():
+        del _notif_hub_threads[slot]
+
+
+def _notif_take_retired() -> tuple:
+    """``(retired, live)`` from ONE ``retired()`` look per entry; the registry keeps only ``live`` (caller holds
+    ``_notif_hub_lock``). Finalization flips the signal without this lock, so a second look could drop an entry from
+    both sides and skip its shutdown drain."""
+    retired: list = []
+    live: list = []
+    for entry in _notif_entries:
+        (retired if entry.retired() else live).append(entry)
+    _notif_entries[:] = live
+    return retired, live
+
+
+def _notif_events_loop() -> None:
+    """Shared queue drain. Each pass decides retirement once, after the blocking read and before routing what it
+    returned: sessions retired by then get their shutdown drain first, over what was just dequeued too; the rest goes
+    to the session whose ownership gate keeps it (a session registered during the read is routable). The queue is
+    read once, as the per-session loop did, so a test's isolated queue stays isolated from a poller started before
+    it."""
+    from tools.process_registry import process_registry
+    queue = process_registry.completion_queue
+    ready: list = []
+    while True:
+        try:
+            with _notif_hub_lock:
+                retired, live = _notif_take_retired()
+            if retired:
+                for evt in ready:  # dequeued after they retired: their drains see it before any live session
+                    queue.put(evt)
+                ready = []
+                for entry in retired:
+                    _notif_for_session(entry, "notification shutdown drain failed",
+                                       lambda e=entry: _notif_drain_retired(e, queue))
+                _notif_cadence_wake.set()  # the cadence thread may have nothing left to serve
+            groups: dict = {}
+            unrouted = []
+            for evt in ready:
+                entry = _notif_pick_entry(evt, live) if live else None
+                if entry is None:
+                    unrouted.append(evt)
+                else:
+                    groups.setdefault(id(entry), (entry, []))[1].append(evt)
+            ready = []
+            for entry, events in groups.values():
+                _notif_for_session(entry, "notification dispatch failed",
+                                   lambda e=entry, ev=events: _notif_handle_entry_events(e, ev, None))
+            for evt in unrouted:  # nobody could answer: requeue for the next pass or a retiring session's drain
+                queue.put(evt)
+            if not live:
+                with _notif_hub_lock:
+                    if not _notif_entries:
+                        _notif_release_slot("events")
+                        return
+                continue
+            if unrouted:
+                time.sleep(0.1)
+            try:
+                first = queue.get(timeout=0.5)
+            except Exception:
+                continue
+            ready = _notif_take_ready(queue, first)
+        except Exception as exc:
+            _notif_log_failure("notification poller pass failed", exc)
+            time.sleep(0.5)
+
+
+def _notif_cadence_loop() -> None:
+    """Shared 5 s cadence: each due session's bot mailbox, /loop + /heartbeat and kanban steps."""
+    while True:
+        try:
+            _notif_cadence_wake.clear()  # before the snapshot: a registration after it wakes the wait below
+            with _notif_hub_lock:
+                if not _notif_entries:
+                    _notif_release_slot("cadence")
+                    return
+                live = [e for e in _notif_entries if not e.retired()]
+            now = time.monotonic()
+            for entry in live:
+                if _notif_cadence_due(entry) <= now:
+                    _notif_for_session(entry, "notification cadence poll failed",
+                                       lambda e=entry: _notif_run_cadence(e, now))
+                    _notif_mark_cadence_attempted(entry, now)
+            next_due = min((_notif_cadence_due(e) for e in live), default=now + 0.5)
+            _notif_cadence_wake.wait(max(0.0, next_due - time.monotonic()))
+        except Exception as exc:
+            _notif_log_failure("notification cadence pass failed", exc)
+            time.sleep(0.5)
+
+
+def _notif_hub_thread(slot: str, loop) -> threading.Thread:
+    """The live shared thread for ``slot``, started if missing (caller holds ``_notif_hub_lock``). It starts from
+    an EMPTY context: a shared thread must not inherit the registering session's profile scope; every per-session
+    step enters its own (``_notif_for_session``)."""
+    thread = _notif_hub_threads.get(slot)
+    if thread is None or not thread.is_alive():
+        thread = threading.Thread(target=contextvars.Context().run, args=(loop,), daemon=True,
+                                  name=f"tui-notif-poller-{slot}")
+        _notif_hub_threads[slot] = thread
+        thread.start()
+    return thread
+
+
 def _start_notification_poller(sid: str, session: dict) -> threading.Event:
-    """Start the background notification poller for a TUI session (thread name is greppable)."""
+    """Register a TUI session with the shared notification pollers (threads stay greppable as
+    ``tui-notif-poller-*``). ``.set()`` on the returned Event retires the session: its pending events get the
+    shutdown drain and it is polled no more."""
     _wire_desktop_sinks()
     stop = threading.Event()
-    t = threading.Thread(target=_notification_poller_loop, args=(stop, sid, session), daemon=True, name=f"tui-notif-poller-{sid}")
-    _notification_pollers[:] = [(s, th) for (s, th) in _notification_pollers if th.is_alive()] + [(stop, t)]
-    t.start()
+    with _notif_hub_lock:
+        _notif_entries.append(_NotifEntry(sid, session, stop))
+        threads = [_notif_hub_thread(slot, loop) for slot, loop in (
+            ("events", _notif_events_loop), ("cadence", _notif_cadence_loop))]
+        _notification_pollers[:] = [(s, th) for (s, th) in _notification_pollers
+                                    if th.is_alive() and not s.is_set()] + [(stop, th) for th in threads]
+    _notif_cadence_wake.set()
     return stop
 
 

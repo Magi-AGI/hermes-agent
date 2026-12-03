@@ -5,7 +5,7 @@ import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { triggerHaptic } from '@/lib/haptics'
 import { nextSubmitTraceId, submitTrace } from '@/lib/submit-trace'
 import { hasClarifyRequest, skipClarifyRequest } from '@/store/clarify'
-import { clearSessionDraft, type ComposerAttachment } from '@/store/composer'
+import { clearSessionDraft, type ComposerAttachment, type SessionDraft, takeSessionDraft } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { enqueueQueuedPrompt, type QueuedPromptEntry } from '@/store/composer-queue'
 import { hasConnectionRequest, skipConnectionRequest } from '@/store/connection-request'
@@ -17,6 +17,8 @@ import { pathifyRefs } from '../path-refs'
 import { composerPlainText } from '../rich-editor'
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
+
+import type { ComposerNewChat } from './use-composer-draft'
 
 interface UseComposerSubmitArgs {
   activeQueueSessionKey: string | null
@@ -33,6 +35,7 @@ interface UseComposerSubmitArgs {
   focusInput: () => void
   inputDisabled: boolean
   loadIntoComposer: (text: string, attachments: ComposerAttachment[]) => void
+  newChatRef: RefObject<ComposerNewChat>
   onCancel: ChatBarProps['onCancel']
   onSteer: ChatBarProps['onSteer']
   onSteerHidden: ChatBarProps['onSteerHidden']
@@ -44,6 +47,12 @@ interface UseComposerSubmitArgs {
   setComposerText: (value: string) => void
   stashAt: (scope: string | null, text?: string, attachments?: ComposerAttachment[]) => void
 }
+
+// Refused words first, a blank line, then whatever was written or attached since: never one over the other.
+const mergeUnsent = (unsent: SessionDraft, newer: SessionDraft): SessionDraft => ({
+  attachments: [...unsent.attachments, ...newer.attachments.filter(a => !unsent.attachments.some(u => u.id === a.id))],
+  text: newer.text.trim() ? `${unsent.text}\n\n${newer.text}` : unsent.text
+})
 
 /**
  * The composer's submit engine — the orchestration seam where the draft and
@@ -69,6 +78,7 @@ export function useComposerSubmit({
   focusInput,
   inputDisabled,
   loadIntoComposer,
+  newChatRef,
   onCancel,
   onSteer,
   onSteerHidden,
@@ -84,6 +94,44 @@ export function useComposerSubmit({
   const scope = useComposerScope()
   const surfaceId = useComposerSurfaceId()
 
+  // One preservation rule for a send or steer the gateway did not take (Codex BLK-1): its words come back without
+  // overwriting anything typed or attached since, and only into the chat they were typed in. That chat is the
+  // captured scope; for a new chat (captured as `null`) it is the stored id THAT chat was re-homed onto meanwhile,
+  // read from this composer's own per-new-chat object. A stored id another new chat or another composer was
+  // re-homed onto is a different chat (D1). A new chat that never got a stored id here (one left mid-create, which
+  // closes its session) has no home but the shared pre-session draft, which any new chat on screen is editing.
+  // If the home is on screen the words merge into the editor (a stash-only write there would be overwritten by
+  // that editor's own persistence); otherwise the session on screen is left alone and they are stashed under the
+  // home, ahead of what was stashed there since. Returns what it did, for the trace.
+  const restoreUnsent = (
+    capturedScope: string | null,
+    capturedChat: ComposerNewChat,
+    unsent: SessionDraft
+  ): 'merged' | 'repainted' | 'stashed' => {
+    const current = activeQueueSessionKeyRef.current ?? null
+    const home = capturedScope ?? capturedChat.storedKey
+
+    if (current !== home) {
+      const stashed = mergeUnsent(unsent, takeSessionDraft(home))
+      stashAt(home, stashed.text, stashed.attachments)
+
+      return 'stashed'
+    }
+
+    const editor = editorRef.current
+
+    const live: SessionDraft = {
+      attachments: scope.attachments.$attachments.get(),
+      text: editor ? composerPlainText(editor) : draftRef.current
+    }
+
+    const restored = mergeUnsent(unsent, live)
+    loadIntoComposer(restored.text, restored.attachments)
+    stashAt(current, restored.text, restored.attachments)
+
+    return live.text.trim().length > 0 || live.attachments.length > 0 ? 'merged' : 'repainted'
+  }
+
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-load + re-stash the draft so the words survive.
   const dispatchSubmit = (
@@ -93,48 +141,53 @@ export function useComposerSubmit({
     traceId: string = nextSubmitTraceId()
   ) => {
     const submittedScope = activeQueueSessionKeyRef.current
+    const submittedChat = newChatRef.current
     const submittedAttachments = attachments ?? []
     const traceOpts = { submitTraceId: traceId }
 
-    const restore = () => {
-      loadIntoComposer(text, submittedAttachments)
-      // Use the scope captured at dispatch, not whatever session is focused
-      // now — the gateway can reject well after the user has switched away,
-      // and re-stashing into the currently-focused session would overwrite
-      // its draft with the rejected text from a different session (#54527).
-      stashAt(submittedScope, text, submittedAttachments)
-    }
+    // A hidden submit is machine text (a setup note, never something the user typed), so a rejection drops it
+    // instead of loading it into the draft. Anything else comes back through restoreUnsent, under the scope and
+    // new chat captured at dispatch (#54527).
+    const rejected = () =>
+      displayKind
+        ? undefined
+        : restoreUnsent(submittedScope, submittedChat, { attachments: submittedAttachments, text })
 
-    // A hidden submit is machine text (a setup note, never something the user
-    // typed), so a rejection drops it instead of loading it into the draft.
-    const rejected = displayKind ? () => {} : restore
-
-    void Promise.resolve(
-      attachments
-        ? onSubmit(text, {
-            attachments,
-            composerScope: submittedScope,
-            ...traceOpts,
-            ...(displayKind ? { displayKind } : {})
-          })
-        : onSubmit(text, { composerScope: submittedScope, ...traceOpts, ...(displayKind ? { displayKind } : {}) })
+    // A synchronous throw from onSubmit lands in .catch like an asynchronous rejection.
+    void new Promise<boolean>(resolve =>
+      resolve(
+        attachments
+          ? onSubmit(text, {
+              attachments,
+              composerScope: submittedScope,
+              ...traceOpts,
+              ...(displayKind ? { displayKind } : {})
+            })
+          : onSubmit(text, { composerScope: submittedScope, ...traceOpts, ...(displayKind ? { displayKind } : {}) })
+      )
     )
       .then(accepted => {
+        const restore = accepted === false ? rejected() : undefined
         submitTrace('composer.result', {
           traceId,
           accepted: accepted !== false,
-          restoredDraft: accepted === false && !displayKind
+          restoredDraft: accepted === false && !displayKind,
+          ...(restore ? { restore } : {})
         })
-        void (accepted === false ? rejected() : clearSessionDraft(submittedScope))
+
+        if (accepted !== false) {
+          clearSessionDraft(submittedScope)
+        }
       })
       .catch(err => {
+        const restore = rejected()
         submitTrace('composer.result', {
           traceId,
           accepted: false,
           restoredDraft: !displayKind,
+          ...(restore ? { restore } : {}),
           threw: String((err as Error | undefined)?.message ?? err).slice(0, 200)
         })
-        rejected()
       })
   }
 
@@ -374,7 +427,8 @@ export function useComposerSubmit({
 
   // Redirect the live turn with a correction. The gateway either restarts the
   // active model request with its displayed context or waits for the current
-  // tool boundary. If the turn already ended, queue the words instead.
+  // tool boundary. If the turn already ended, queue the words instead — or, with
+  // no queue key to hold them, put them back in the composer.
   const steerDraft = (traceId: string = nextSubmitTraceId()) => {
     const text = draftRef.current.trim()
 
@@ -386,19 +440,27 @@ export function useComposerSubmit({
       return
     }
 
+    // Captured at dispatch, like dispatchSubmit; restoreUnsent never repaints another session.
+    const steeredScope = activeQueueSessionKeyRef.current
+    const steeredChat = newChatRef.current
+
     triggerHaptic('submit')
     clearDraft()
 
-    void Promise.resolve(onSteer(text)).then(
+    // A synchronous throw from onSteer lands in the rejection handler like an asynchronous one.
+    void new Promise<boolean>(resolve => resolve(onSteer(text))).then(
       accepted => {
         const requeued = Boolean(!accepted && activeQueueSessionKey)
+        // Refused with no queue key: the words go back, without overwriting newer input.
+        const restore =
+          !accepted && !activeQueueSessionKey
+            ? restoreUnsent(steeredScope, steeredChat, { attachments: [], text })
+            : undefined
         submitTrace('steer.result', {
           traceId,
           accepted: Boolean(accepted),
           requeued,
-          // Rejected with no queue key: the words are gone from the composer
-          // AND not queued — the one steer outcome that loses input.
-          ...(!accepted && !activeQueueSessionKey ? { lost: 'no-queue-key' } : {})
+          ...(restore ? { restoredDraft: true, restore } : {})
         })
 
         if (requeued && activeQueueSessionKey) {
@@ -407,11 +469,15 @@ export function useComposerSubmit({
       },
       err => {
         // A thrown steer used to be an unhandled rejection that dropped the
-        // words; requeue them like a rejected steer.
+        // words; keep them like a refused steer (queue, else restore).
+        const restore = activeQueueSessionKey
+          ? undefined
+          : restoreUnsent(steeredScope, steeredChat, { attachments: [], text })
         submitTrace('steer.result', {
           traceId,
           accepted: false,
           requeued: Boolean(activeQueueSessionKey),
+          ...(restore ? { restoredDraft: true, restore } : {}),
           threw: String((err as Error | undefined)?.message ?? err).slice(0, 200)
         })
 

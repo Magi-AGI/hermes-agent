@@ -1150,14 +1150,14 @@ class SessionMessagesMixin:
         """Fixed-width durable identity for indexed display-generation lookup."""
         return hashlib.sha256(repr(key).encode("utf-8", "surrogatepass")).digest()
 
-    def _dedupe_display_generations(self, rows):
-        """Collapse compaction generations so each logical message appears once (the protected tail is copied
-        into each generation: same role/content/timestamp, different ``active``/id); prefer the live row, then
-        the newest. The ONE definition every display projection shares. *rows* must be ordered by ``id``."""
-        seen: Dict[Tuple[Any, ...], Any] = {}
-        first_id: Dict[Tuple[Any, ...], int] = {}
+    @staticmethod
+    def _display_representatives(rows, key_of):
+        """The ONE display-generation policy: rows sharing ``key_of(row)`` are one logical message, represented by
+        the live row, else the newest. *rows* must be ordered by ``id``."""
+        seen: Dict[Any, Any] = {}
+        first_id: Dict[Any, int] = {}
         for row in rows:
-            key = self._display_dedupe_key(row)
+            key = key_of(row)
             cur = seen.get(key)
             if cur is None or (row["active"], row["id"]) > (cur["active"], cur["id"]):
                 seen[key] = row
@@ -1165,6 +1165,58 @@ class SessionMessagesMixin:
         # Order by the logical message's FIRST row, not the chosen representative's: a protected-tail
         # copy in a newer generation has a higher id than messages emitted after the original.
         return [seen[key] for key in sorted(seen, key=first_id.__getitem__)]
+
+    def _dedupe_display_generations(self, rows):
+        """Collapse compaction generations so each logical message appears once (the protected tail is copied
+        into each generation: same role/content/timestamp, different ``active``/id), keyed on content. Shares
+        :meth:`_display_representatives` with the identity-keyed reader. *rows* must be ordered by ``id``."""
+        return self._display_representatives(rows, self._display_dedupe_key)
+
+    def _fetch_display_rows(self, session_ids: List[str], *, with_session_id: bool):
+        """Deduped display rows for *session_ids*, reading payload only for the rows shown. The durable
+        ``display_identity`` (the write-time hash of ``_display_dedupe_key``) picks representatives: with no
+        duplicate identity in scope one payload read returns every row as today; with duplicates an
+        id/active/identity scan chooses them and only their payload is fetched. A NULL identity in scope (legacy or
+        edited rows) falls back to the content dedupe. Every decision and the payload it selects come from ONE read
+        snapshot, so a generation cloned mid-read cannot reach the caller undeduped. Never writes (no backfill), so
+        it is safe on a read-only handle."""
+        marks, params = _placeholders(session_ids), tuple(session_ids)
+        columns_sql = f"{'session_id, ' if with_session_id else ''}{self._CONVERSATION_ROW_COLUMNS}"
+
+        def read(conn):
+            def every_row():
+                return self._fetch_conversation_rows(
+                    session_ids, _DISPLAY_ACTIVE_CLAUSE, with_session_id=with_session_id, conn=conn)
+
+            conn.execute("BEGIN")
+            try:
+                if not {"display_order", "display_identity"} <= set(self._message_column_names(conn)):
+                    return self._dedupe_display_generations(every_row())
+                if conn.execute(
+                        f"SELECT 1 FROM messages WHERE session_id IN ({marks}){_DISPLAY_ACTIVE_CLAUSE} "
+                        "AND (display_order IS NULL OR display_identity IS NULL) LIMIT 1",
+                        params).fetchone() is not None:
+                    return self._dedupe_display_generations(every_row())
+                if conn.execute(
+                        f"SELECT 1 FROM messages WHERE session_id IN ({marks}) AND display_identity IS NOT NULL"
+                        f"{_DISPLAY_ACTIVE_CLAUSE} GROUP BY display_identity HAVING COUNT(*) > 1 LIMIT 1",
+                        params).fetchone() is None:
+                    # No two rows share an identity: each is its own representative, in id order, as today.
+                    return every_row()
+                chosen = self._display_representatives(conn.execute(
+                    f"SELECT id, active, display_identity FROM messages WHERE session_id IN ({marks})"
+                    f"{_DISPLAY_ACTIVE_CLAUSE} ORDER BY id", params).fetchall(), lambda row: row["display_identity"])
+                ids, fetched = [row["id"] for row in chosen], {}
+                for start in range(0, len(ids), 900):  # SQLite's bound-variable ceiling
+                    chunk = ids[start:start + 900]
+                    fetched.update((row["id"], row) for row in conn.execute(
+                        f"SELECT {columns_sql} FROM messages WHERE id IN ({_placeholders(chunk)})", tuple(chunk)))
+                return [fetched[row_id] for row_id in ids]
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+        return self._read_retrying_ioerr(read)
 
     def _ensure_display_order(self, session_id: str) -> bool:
         """Backfill one legacy session once, preserving the pre-index display identity exactly."""
@@ -1398,13 +1450,16 @@ class SessionMessagesMixin:
                 seen.add(current)
             return best if best is not None else session_id
 
-    def _fetch_conversation_rows(self, session_ids: List[str], active_clause: str, *, with_session_id: bool):
+    def _fetch_conversation_rows(self, session_ids: List[str], active_clause: str, *, with_session_id: bool,
+                                 conn=None):
         """``_CONVERSATION_ROW_COLUMNS`` rows for *session_ids* ORDER BY id (timestamps are not monotonic
-        and would break tool-call adjacency)."""
-        return self._read_all(
-            f"SELECT {'session_id, ' if with_session_id else ''}{self._CONVERSATION_ROW_COLUMNS} "
-            f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
-            f"{active_clause} ORDER BY id", tuple(session_ids))
+        and would break tool-call adjacency); *conn* reads inside the caller's snapshot."""
+        sql = (f"SELECT {'session_id, ' if with_session_id else ''}{self._CONVERSATION_ROW_COLUMNS} "
+               f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
+               f"{active_clause} ORDER BY id")
+        if conn is not None:
+            return conn.execute(sql, tuple(session_ids)).fetchall()
+        return self._read_all(sql, tuple(session_ids))
 
     def get_messages_as_conversation(self, session_id: str, include_ancestors: bool = False,
                                      include_inactive: bool = False, repair_alternation: bool = False,
@@ -1415,11 +1470,14 @@ class SessionMessagesMixin:
         repairs the loaded list for LIVE REPLAY callers (a durable ``user;user`` pair would re-trigger the
         per-request repair forever), preserving summary markers before repair so derivative context
         cannot merge with an original user turn; the stored transcript is never mutated."""
-        rows = self._fetch_conversation_rows(
-            self._resume_lineage_ids(session_id) if include_ancestors else [session_id],
-            self._active_clause(include_inactive, include_compacted), with_session_id=False)
-        if include_compacted:
-            rows = self._dedupe_display_generations(rows)
+        session_ids = self._resume_lineage_ids(session_id) if include_ancestors else [session_id]
+        if include_compacted and not include_inactive:
+            rows = self._fetch_display_rows(session_ids, with_session_id=False)
+        else:
+            rows = self._fetch_conversation_rows(
+                session_ids, self._active_clause(include_inactive, include_compacted), with_session_id=False)
+            if include_compacted:
+                rows = self._dedupe_display_generations(rows)
         return self._rows_to_conversation(rows, session_id=session_id, include_ancestors=include_ancestors,
             repair_alternation=repair_alternation, include_row_ids=include_row_ids,
             include_summary_markers=repair_alternation)
@@ -1584,8 +1642,7 @@ class SessionMessagesMixin:
         session_ids = self._resume_lineage_ids(session_id)
         if len(session_ids) <= 1:
             return []
-        rows = self._dedupe_display_generations(
-            self._fetch_conversation_rows(session_ids, _DISPLAY_ACTIVE_CLAUSE, with_session_id=True))
+        rows = self._fetch_display_rows(session_ids, with_session_id=True)
         ancestor_ids = {int(row["id"]) for row in rows if row["session_id"] != session_id and row["id"] is not None}
         if not ancestor_ids:
             return []

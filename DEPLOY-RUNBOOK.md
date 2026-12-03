@@ -41,6 +41,10 @@ Use `scripts\install.ps1` stages directly (never wrap in a function that re-spla
    - STT: `python -c "import faster_whisper, ctranslate2"` in the InstallDir venv. If `uv sync` pruned them, reinstall
      the lazy extras (ctranslate2 pinned 4.7.2) and re-check CUDA per `hermes-stt-setup`.
    - Import probe for the rest: `hermes doctor` (step 5) reports missing modules; fix before relaunch.
+   - **Warning - step 3 rebuilds in place.** Item 1 checked the candidate out into InstallDir, so the step 3 pack
+     can modify the installed bundle (`apps\desktop\release\win-unpacked`) and leaves no separate build to verify it
+     against. Pack in a separate checkout, never the live InstallDir, using the safe procedure in
+     `docs/DEPLOY-RUNBOOK-desktop.md`; a desktop bundle built in place is unverified there, not clean.
 3. Desktop, only if step 0.4 found desktop/shared changes: copy `apps\desktop\release\win-unpacked` aside first
    (`win-unpacked.bak-<date>`), then `-Stage node-deps` and `-Stage desktop -IncludeDesktop` (cold npm ci ~2 h; the
    pinned Node is `.tools\node-v26.10.0-win-x64`, matching `.nvmrc`).

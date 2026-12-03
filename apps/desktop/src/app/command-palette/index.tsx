@@ -914,6 +914,21 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
             label: cc.restartGateway,
             run: () => void runGatewayRestart()
           },
+          // Only where the desktop bridge can restart its backend (not the web
+          // embed or an older shell); on Windows and Linux this row is the only
+          // way in, since only macOS has the Window menu.
+          ...(typeof window.hermesDesktop?.restartBackend === 'function'
+            ? [
+                {
+                  icon: RefreshCw,
+                  id: 'cc-restart-backend',
+                  keywords: ['backend', 'restart', 'recover', 'reopen', 'windows', 'system'],
+                  // The confirm, the restart and the outcome are main-process dialogs (hermes:backend:restart).
+                  label: t.settings.model.restartBackend,
+                  run: () => void Promise.resolve(window.hermesDesktop?.restartBackend?.()).catch(() => undefined)
+                }
+              ]
+            : []),
           {
             detail: updateVersionLabel,
             icon: Download,

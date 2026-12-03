@@ -15,8 +15,8 @@ import { HermesGateway, setApiRequestConnection } from '@/hermes'
 import { translateNow } from '@/i18n'
 import {
   decideLivenessForceClose,
-  LIVENESS_PROBE_TIMEOUT_MS,
-  LIVENESS_REPROBE_DELAY_MS
+  LIVENESS_REPROBE_DELAY_MS,
+  probeGatewayLiveness
 } from '@/lib/gateway-liveness-policy'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { isTimeoutError, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
@@ -1980,17 +1980,18 @@ function clearSecondaryLivenessReprobe(entry: Secondary): void {
 // 'open' forever and fires no close event, so without this close an in-flight
 // request rides a dead transport until its per-call timeout — prompt.submit's
 // is 30 minutes. Closing arms the entry's ordinary reconnect backoff via its
-// onState('closed') handler; a healthy-but-busy backend answers the ping and
-// keeps its socket (#94769 review).
+// onState('closed') handler. A healthy-but-busy backend answers the probe's
+// `gateway.ping` from its socket reader, without a request worker
+// (probeGatewayLiveness), and keeps its socket (#94769 review).
 function probeSecondaryLiveness(entry: Secondary): void {
-  void entry.gateway.request('ping', {}, LIVENESS_PROBE_TIMEOUT_MS).then(
+  void probeGatewayLiveness(entry.gateway).then(
     () => {
       entry.livenessProbeFailures = 0
       clearSecondaryLivenessReprobe(entry)
     },
     (error: unknown) => {
       // -32601 (method not found) = a version-skewed but HEALTHY backend that
-      // predates the ping method — the same compatibility carve-out the
+      // predates `gateway.ping` — the same compatibility carve-out the
       // primary's probe makes in use-gateway-boot.
       if (isMissingRpcMethod(error)) {
         entry.livenessProbeFailures = 0

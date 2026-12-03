@@ -73,6 +73,13 @@ import { canImportHermesCli, PROBE_TIMEOUT_MS, shouldTrustHermesOverride, verify
 import { waitForDashboardPortAnnouncement } from './backend-ready'
 import { recycleOwnedBackend } from './backend-recycle'
 import { isPidAliveWindows, waitForBackendRelease } from './backend-release-gate'
+import {
+  type BackendRestartResult,
+  type BackendRestartUi,
+  createBackendRestartControl,
+  type RestartTarget
+} from './backend-restart-control'
+import { readBackendRestartRecord, readRecordText } from './backend-restart-record'
 import { createBackendServeSupportResolver } from './backend-serve-support'
 import {
   isHostKeyChangedBootFailure,
@@ -7524,6 +7531,15 @@ function buildApplicationMenu() {
       click: () =>
         void reopenSessionWindows().catch(err =>
           rememberLog(`[session-windows] reopen failed: ${err?.message || err}`)
+        )
+    },
+    // Q7: asks first, then stops and restarts the backend and reopens the saved windows (backend-restart-control.ts).
+    // macOS only, like this whole menu (application-menu-startup.ts): elsewhere the command palette row is the way in.
+    {
+      label: 'Restart Backend…',
+      click: (_item, focused) =>
+        void requestBackendRestart(focused as BrowserWindow | undefined).catch(err =>
+          rememberLog(`[backend-restart] request failed: ${err?.message || err}`)
         )
     }
   ]
@@ -16290,21 +16306,126 @@ const hudIpc = registerHudIpc({
   }
 })
 
-ipcMain.handle('hermes:backend:recycle', async (_event, profile) => {
-  // Models-page recovery after a code-skew 503 (#97046): kill the owned
-  // SSH serve (if any) before the local child so reconnect cannot reuse a
-  // stale lockfile. Soft primary teardown keeps the renderer shell mounted.
-  await recycleOwnedBackend({
+// Kill the owned SSH serve (if any) before the local child so a reconnect
+// cannot reuse a stale lockfile; the soft primary teardown keeps the renderer
+// shell mounted. Teardown only: the respawn follows the renderers' reconnect
+// after sendConnectionApplied.
+function recycleOwnedBackendFor(profile: string) {
+  return recycleOwnedBackend({
     notifyApplied: sendConnectionApplied,
     primaryProfile: primaryProfileKey(),
-    profile: typeof profile === 'string' ? profile : '',
+    profile,
     teardownPool: teardownPoolBackendAndWait,
     teardownPrimary: () => teardownPrimaryBackendAndWait({ soft: true }),
     teardownSsh: value => teardownSshConnection(value || null)
   })
+}
+
+ipcMain.handle('hermes:backend:recycle', async (_event, profile) => {
+  // Models-page recovery after a code-skew 503 (#97046).
+  await recycleOwnedBackendFor(typeof profile === 'string' ? profile : '')
 
   return { ok: true }
 })
+
+// --- Q7 "Restart Backend" (command palette; also the Window menu on macOS) --
+// Asks first, records the saved windows and the chats mid-turn, stops the
+// local primary through the same teardown as hermes:backend:recycle, waits
+// for the respawn, then reopens the saved windows
+// (backend-restart-control.ts over backend-restart-command.ts).
+const BACKEND_RESTART_RECORD_PATH = path.join(app.getPath('userData'), 'backend-restart-record.json')
+
+// The one backend Restart Backend restarts: the main backend Hermes runs on
+// this computer. A main profile routed to another machine (SSH, URL, cloud) is
+// refused: teardown only drops the connection there, and a Windows SSH
+// remote's serve is not even stopped (teardownSshState), so health afterwards
+// would not prove a restart. A managed update owns the primary while it
+// restores it. Same route resolution as resolveRemoteBackend.
+function backendRestartTarget(): RestartTarget {
+  const profile = primaryProfileKey()
+  const profileKey = String(profile || '').trim() || 'default'
+
+  if ([...managedPrimaryRestoreOwners.values()].some(owner => owner.profile === profileKey)) {
+    return { reason: 'A Hermes update is restoring the main backend. Try again once it has finished.', supported: false }
+  }
+
+  const route = resolveDesktopRemoteRoute({
+    config: readDesktopConnectionConfig(),
+    env: {
+      token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
+      url: process.env.HERMES_DESKTOP_REMOTE_URL
+    },
+    profile,
+    registry: readDesktopConnectionsRegistry()
+  })
+
+  if (route) {
+    const over = route.kind === 'ssh' ? ' over SSH' : ''
+
+    return {
+      reason: `The main profile ("${profileKey}") uses a backend that runs on another machine${over}. Restart Backend only restarts a backend Hermes runs on this computer; restart that one where it runs.`,
+      supported: false
+    }
+  }
+
+  return { profile: profileKey, supported: true }
+}
+
+const backendRestartControl = createBackendRestartControl<any>({
+  activeWork: () => mergeActiveWork(activeWorkByWebContents.values()),
+  target: backendRestartTarget,
+  isMac: IS_MAC,
+  reopenInProgress: () => reopenQueue.isActive,
+  readSavedWindows: () => readSessionWindowsState(),
+  // Read back for the confirm by trusted main only: the path resolved above, never one a renderer names.
+  // readRecordText refuses non-files and anything over 1 MiB; the readback gives up after 5 s.
+  readLastRecord: () => readBackendRestartRecord(BACKEND_RESTART_RECORD_PATH, readRecordText),
+  recordLocation: BACKEND_RESTART_RECORD_PATH,
+  writeRecord: async text => {
+    fs.mkdirSync(path.dirname(BACKEND_RESTART_RECORD_PATH), { recursive: true })
+    writeFileAtomic(BACKEND_RESTART_RECORD_PATH, text)
+  },
+  recycle: () => recycleOwnedBackendFor(''),
+  waitForReady: async signal => {
+    const connection = await connectDesktopProfileRoute({ connectionId: null, profile: primaryProfileKey() })
+    await waitForHermes(connection.baseUrl, connection.token, signal, connection.authMode, connection.headers)
+
+    return true
+  },
+  // A window forgotten while the restart runs closed on purpose: 'skipped',
+  // not a failure (reopen-queue.ts).
+  runEntry: entry =>
+    savedWindowLayout.isForgotten(entry.windowId) ? Promise.resolve('skipped' as const) : runReopenEntry(entry),
+  describeWindow: entry => (entry.sessionId ? `${entry.windowId} (session ${entry.sessionId})` : entry.windowId),
+  log: message => rememberLog(`[backend-restart] ${message}`)
+})
+
+// The dialogs belong to the window that asked (parent first); with that
+// window gone they are app-modal.
+function backendRestartUi(parent?: BrowserWindow | null): BackendRestartUi {
+  const owner = () => (parent && !parent.isDestroyed() ? parent : null)
+
+  return {
+    confirm: async options => {
+      const owned = owner()
+      const { response } = owned ? await dialog.showMessageBox(owned, options) : await dialog.showMessageBox(options)
+
+      return response
+    },
+    inform: message => {
+      const owned = owner()
+      const options = { ...message, buttons: ['OK'], noLink: true }
+
+      return owned ? dialog.showMessageBox(owned, options) : dialog.showMessageBox(options)
+    }
+  }
+}
+
+function requestBackendRestart(parent?: BrowserWindow | null): Promise<BackendRestartResult> {
+  return backendRestartControl.request(backendRestartUi(parent))
+}
+
+ipcMain.handle('hermes:backend:restart', event => requestBackendRestart(BrowserWindow.fromWebContents(event.sender)))
 
 // Renderer "Reload and retry": one teardown per failure however many windows click Retry
 // (the 08-27 reset storm). Clear the latched failure and reset connection state so the next

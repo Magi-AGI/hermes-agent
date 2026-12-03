@@ -184,6 +184,50 @@ describe('useComposerDraft — attachment scope stays coherent with the committe
     clearSessionDraft(null)
   })
 
+  // D1: a send or steer from a new chat keeps this object, so its restore follows only that chat's own re-homing.
+  it('records the stored id on the new chat this composer re-homed, and on no other new chat', () => {
+    let draft!: ReturnType<typeof useComposerDraft>
+
+    function Draft({ sessionKey }: { sessionKey: string | null }) {
+      draft = useComposerDraft({
+        activeQueueSessionKey: sessionKey,
+        focusKey: null,
+        inputDisabled: false,
+        queueEditRef: { current: null },
+        sessionId: sessionKey ?? ''
+      })
+
+      return null
+    }
+
+    const { rerender } = render(<Draft sessionKey={null} />)
+    const leftForAnotherSession = draft.newChatRef.current
+
+    // Opening an existing session from a new chat is not a re-home: nothing announced, nothing recorded.
+    act(() => {
+      rerender(<Draft sessionKey="session-A" />)
+    })
+
+    expect(leftForAnotherSession.storedKey).toBeNull()
+
+    act(() => {
+      rerender(<Draft sessionKey={null} />)
+    })
+
+    const rehomed = draft.newChatRef.current
+    expect(rehomed).not.toBe(leftForAnotherSession)
+
+    // The first send's session.create announces the stored id and this composer's swap adopts it. The pre-session
+    // bucket is empty here, as after a send cleared it, so this also pins "announcement matched", not "draft moved".
+    announceNewSessionDraftKey('session-B')
+    act(() => {
+      rerender(<Draft sessionKey="session-B" />)
+    })
+
+    expect(rehomed.storedKey).toBe('session-B')
+    expect(leftForAnotherSession.storedKey).toBeNull()
+  })
+
   it('applies a delayed image preview when it resolves while its attachment draft is inactive', async () => {
     const fullResolution =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+GkZcAAAAASUVORK5CYII='
