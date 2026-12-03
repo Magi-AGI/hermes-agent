@@ -286,6 +286,39 @@ def _discover_files(roots: List[Path]) -> List[Path]:
     return sorted(out)
 
 
+def _current_job_limit_flags() -> int | None:
+    """``LimitFlags`` of the Job Object this process is in (the innermost one when jobs
+    nest), or None when it is in none. Windows only."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", w.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", w.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", w.DWORD), ("SchedulingClass", w.DWORD)]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [("Basic", _Basic), ("Io", ctypes.c_ulonglong * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    info = _Extended()
+    k32 = ctypes.WinDLL("kernel32")
+    # A NULL job handle names the calling process's own job; the call fails when there is none.
+    # Class 9 (extended limits) is the class run_tests_isolated.py sets KILL_ON_JOB_CLOSE with.
+    if not k32.QueryInformationJobObject(None, 9, ctypes.byref(info), ctypes.sizeof(info), None):
+        return None
+    return int(info.Basic.LimitFlags)
+
+
+def _job_reaps_tree(flags: int | None) -> bool:
+    """True for a job that kills every member when it closes (KILL_ON_JOB_CLOSE, 0x2000) and
+    that no member can leave (neither BREAKAWAY_OK, 0x800, nor SILENT_BREAKAWAY_OK, 0x1000):
+    every descendant of a member is then the job's to end."""
+    return flags is not None and bool(flags & 0x2000) and not flags & (0x0800 | 0x1000)
+
+
 def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
     """Kill the pytest subprocess and every descendant it spawned.
 
@@ -305,6 +338,14 @@ def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
 
     Windows: ``taskkill /F /T /PID`` walks the recorded ppid chain and
     terminates the whole tree, even when the root has already exited.
+    Not inside a job that reaps the tree (``_job_reaps_tree``), which is
+    where ``scripts/run_tests_isolated.py`` runs this runner: closing that
+    job already ends every descendant, so taskkill would add nothing there
+    but the chance of reaching outside it (``/T`` follows recorded parent
+    PIDs, and a process left over from an earlier holder of ``proc.pid``'s
+    number records that same parent). There only the direct child is
+    killed, through its own handle; its descendants live until the job
+    closes.
 
     Why not psutil: psutil walks the parent-child tree, but in the
     happy path the root has already been reaped so ``psutil.Process(pid)``
@@ -317,16 +358,16 @@ def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
         return
 
     if sys.platform == "win32":
-        try:
-            
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )  # windows-footgun: ok
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            pass
+        if not _job_reaps_tree(_current_job_limit_flags()):
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )  # windows-footgun: ok
+            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+                pass
     else:
         # POSIX: kill the captured pgid. Local-import signal so the
         # SIGKILL attribute is never referenced on Windows.

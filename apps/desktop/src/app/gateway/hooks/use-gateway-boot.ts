@@ -17,8 +17,8 @@ import { translateNow } from '@/i18n'
 import { desktopDefaultCwd } from '@/lib/desktop-fs'
 import {
   decideLivenessForceClose,
-  LIVENESS_PROBE_TIMEOUT_MS,
-  LIVENESS_REPROBE_DELAY_MS
+  LIVENESS_REPROBE_DELAY_MS,
+  probeGatewayLiveness
 } from '@/lib/gateway-liveness-policy'
 import { BACKEND_BOOT_WAIT_TIMEOUT_MS, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 import {
@@ -579,9 +579,11 @@ export function useGatewayBoot({
       // connectionState stays 'open' while every RPC hangs until its per-call
       // timeout — prompt.submit's is 30 minutes, which reads as "enter does
       // nothing until I restart the app". Probe liveness with a short-bounded
-      // ping; on failure force the socket down so the onState handler above
-      // schedules a reconnect (and resetTileRuntimeBindings re-resumes tiles),
-      // instead of letting the user's next submit hang against a dead socket.
+      // `gateway.ping`, which the backend's socket reader answers without a
+      // request worker (probeGatewayLiveness); on failure force the socket down
+      // so the onState handler above schedules a reconnect (and
+      // resetTileRuntimeBindings re-resumes tiles), instead of letting the
+      // user's next submit hang against a dead socket.
       //
       // A TIMEOUT is not always proof of death, though (#95327): a backend
       // mid-tool-call can starve its loop past this budget while perfectly
@@ -591,10 +593,10 @@ export function useGatewayBoot({
       // one inconclusive probe DEFERS the teardown behind a bounded re-probe;
       // only an exhausted streak (or no in-flight work) closes.
       try {
-        await gateway.request('ping', {}, LIVENESS_PROBE_TIMEOUT_MS)
+        await probeGatewayLiveness(gateway)
         livenessProbeFailures = 0
       } catch (probeErr) {
-        // A version-skewed backend that predates the ping method answers
+        // A version-skewed backend that predates `gateway.ping` answers
         // -32601 (method not found) — a HEALTHY response, not a dead socket.
         // Force-closing on it would spin the reconnect loop forever. Every
         // other failure (timeout on a swallowed ping, transport error) means

@@ -35,6 +35,7 @@ What this runner guarantees, and what it does not:
    tracked files, and writes inside an ignored directory that existed before the run.
 
 Usage: python scripts/run_tests_isolated.py [--timeout SECONDS] [--] [run_tests_parallel.py args]
+       python scripts/run_tests_isolated.py [--timeout SECONDS] --vitest-node NODE_EXE -- [vitest run args]
 """
 from __future__ import annotations
 
@@ -59,6 +60,10 @@ _FORWARD = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
 _FORWARD_PREFIX = ("HERMES_TEST_",)  # the runner's own documented knobs (workers, paths, timeouts)
 _DETERMINISTIC = {"TZ": "UTC", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0"}
+# --vitest-node mode only: options that open a UI/browser, watch, serve or attach a debugger are
+# refused before anything is spawned (NO-UNEXPECTED-GUI directive).
+_VITEST_DENY = ("--ui", "--open", "--browser", "--watch", "-w", "--inspect", "--inspect-brk",
+                "--inspectBrk", "--api")
 
 
 def _real_live_roots() -> list[Path]:
@@ -299,11 +304,36 @@ class _Proc:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--timeout", type=float, default=None)
+    ap.add_argument("--vitest-node", metavar="NODE_EXE", default=None,
+                    help="run `vitest run` with this explicit node.exe instead of the pytest runner")
     ap.add_argument("runner_args", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     args = [x for x in a.runner_args if x != "--"]
     if os.name != "nt":
         sys.exit("run_tests_isolated.py is for native Windows; use scripts/run_tests.sh elsewhere")
+    if a.vitest_node is not None:  # JS/TS: same sandbox, job and scans; only the delegate differs
+        node = Path(a.vitest_node)
+        entry = REPO / "node_modules" / "vitest" / "vitest.mjs"
+        desktop = REPO / "apps" / "desktop"
+        try:  # a stat error must not escape as a traceback that echoes the supplied path (D1)
+            node_ok = node.is_absolute() and node.is_file()
+        except OSError:
+            node_ok = False
+        if not node_ok:
+            ap.error("--vitest-node needs the absolute path of an existing node.exe (no PATH lookup)")
+        if not (entry.is_file() and (desktop / "vitest.config.ts").is_file()):
+            ap.error("--vitest-node needs node_modules/vitest/vitest.mjs and apps/desktop/vitest.config.ts")
+        if any(t.split("=", 1)[0].split(".", 1)[0] in _VITEST_DENY
+               or (len(t) - len(t.lstrip("-")) not in (0, 2)  # cac reads -wu / ---w letter by letter (D2)
+                   and any("-" + ch in _VITEST_DENY for ch in t.lstrip("-").split("=", 1)[0]))
+               or (len(t) - len(t.lstrip("-")) == 2  # cac maps --w to watch's one-letter alias w (D3)
+                   and "-" + t.lstrip("-").split("=", 1)[0].split(".", 1)[0] in _VITEST_DENY)
+               or (t.startswith("-")  # fail-closed on a malformed/empty option name, e.g. -=w / --=w (D4)
+                   and not t.lstrip("-").split("=", 1)[0].split(".", 1)[0])
+               for t in args):
+            ap.error("refused in an isolated run: " + " ".join(_VITEST_DENY))
+        delegate = [str(node), str(entry), "run", *args]
+        print(f"[isolated-run] delegate: vitest node={node} entry={entry} cwd={desktop}", file=sys.stderr)
 
     box = Path(tempfile.mkdtemp(prefix="isolated-run-"))
     problems_before: list[str] = []
@@ -312,8 +342,11 @@ def main() -> int:
     job = _Job()
     rc = 1
     try:
-        proc = job.spawn([sys.executable, str(REPO / "scripts" / "run_tests_parallel.py"), *args],
-                         env=_sandbox_env(box), cwd=str(REPO))
+        if a.vitest_node is not None:
+            proc = job.spawn(delegate, env=_sandbox_env(box), cwd=str(desktop))
+        else:
+            proc = job.spawn([sys.executable, str(REPO / "scripts" / "run_tests_parallel.py"), *args],
+                             env=_sandbox_env(box), cwd=str(REPO))
         rc = proc.wait(timeout=a.timeout)
     except subprocess.TimeoutExpired:
         print(f"[isolated-run] timeout after {a.timeout}s; killing the job", file=sys.stderr)
