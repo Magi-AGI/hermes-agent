@@ -1073,7 +1073,22 @@ class ProcessRegistry(ProcessCheckpointMixin):
         doesn't hide progress from process(action="poll")."""
         env = _sanitize_subprocess_env(os.environ, env_vars)
         env["PYTHONUNBUFFERED"] = "1"
-        return env
+        # NO-UNEXPECTED-GUI: same guard as local.py::_make_run_env, on the built env (never os.environ);
+        # it writes only its own opener-control keys. A guard failure must never break a background spawn.
+        try:
+            from tools.gui_opener_guard import guarded_child_env
+            try:  # gate-verified no-op browser or None, exactly as in local.py::_make_run_env
+                from tools.gui_noop_browser import seam_shim_path
+                shim_path = seam_shim_path()
+            except Exception as exc:  # presence-only warnings, as in local.py::_make_run_env
+                logger.warning("GUI no-op browser gate failed (%s); child BROWSER left unguarded",
+                               type(exc).__name__)
+                shim_path = None
+            return guarded_child_env(env, shim_path=shim_path)
+        except Exception as exc:
+            logger.warning("GUI opener guard failed (%s); background child env left unguarded",
+                           type(exc).__name__)
+            return env
 
     def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
         """Register before the reader can publish completion, even for an exited child."""

@@ -449,6 +449,85 @@ DANGEROUS_PATTERNS = [
     (_CMDPOS + r'brew\s+' + _PKG_OPTS + r'(?:uninstall|remove|rm)\b', "package manager uninstall"),
 ]
 
+# ---- GUI openers (NO-UNEXPECTED-GUI directive) ----------------------------------------------
+# A browser, file viewer or app window the user did not ask for is a side effect like any other:
+# on Windows `npm help <x>`, `git help <x>` and `git <cmd> --help` open the default browser, and
+# start/explorer/xdg-open/open/webbrowser open windows directly. The safe spellings stay ungated
+# (`npm <cmd> --help`, `npx --help`, `git <cmd> -h`, `--no-browser`, `--open=false`). One key per
+# opener family, so approving one family never covers another. Appended AFTER every existing rule
+# so a command they already flag keeps its key and its stored approvals; the structural -c/heredoc
+# findings are reported only after this whole table, so a window opened inside `bash -c`,
+# `python -c` or `powershell -Command` surfaces its GUI key and a standing approval of the carrier
+# never covers it. Each rule's first `\b` segment (its _PATTERN_KEY_ALIASES legacy key) is unique
+# to this table, so no pre-description approval can pre-approve a GUI key. Detection only: how a
+# finding is approved, denied or persisted is unchanged.
+_GUI_END = r'(?=[\s;|&)`]|$)'
+# _CMDPOS plus bare VAR=value assignments and an optional directory prefix.
+_GUI_CMD = _CMDPOS + r'(?:\w+=\S*[ \t]+)*(?:\S*[/\\])?'
+# The rest of one simple command, quoted strings opaque: "--open" in a commit message is prose.
+_GUI_ARGS = r'(?:[^\n;|&"\']|"[^"\n]*"|\'[^\'\n]*\')*'
+_GUI_STOP = r'[ \t]*(?:$|[\n;|&)`])'
+# `start` / `open` also begin heredoc prose lines ("Start the server"), so they count only before
+# end of command, a quote, an option, or an operand shaped like a URI, path, variable or file.
+_GUI_OPERAND = (r'(?:["\'`$%~]|\.{1,2}(?=[\s/\\;|&]|$)|[-/][a-z]|[a-z][\w+.-]*:[^\s;|&]'
+                r'|[^\s;|&"\']*[/\\]|[^\s;|&"\']+\.[a-z0-9]{1,5}(?=[\s;|&"\']|$))')
+# git global options; -C/-c and the separable long options own their value. Atomic, so a
+# non-match never backtracks through the option run.
+_GUI_GIT_OPTS = (r'(?>(?:[ \t]+(?:-c[ \t]+[^\s;|&]+|--(?:git-dir|work-tree|namespace)[ \t]+[^\s;|&]+'
+                 r'|--(?!help\b)[\w-]+(?:=[^\s;|&]*)?|-(?!-|h\b)\w+))*)')
+_GUI_GIT = "git help opens docs in a browser (use -h for text)"
+_GUI_NPM = "npm help/docs opens a browser (use --help for text)"
+_GUI_DEV = "dev server opens a browser (omit --open, pass --no-browser)"
+_GUI_DESKTOP = "desktop opener launches a window (start/open/xdg-open/explorer)"
+_GUI_PYTHON = "Python webbrowser/os.startfile opens a window"
+_GUI_GH = "gh --web/browse opens a browser"
+_GUI_OPENER_PATTERNS = [
+    # `git help <page>`, `git help -w`, `git --help <cmd>` / `git -h <cmd>` (git rewrites both).
+    (_GUI_CMD + r'\bgit(?:\.exe)?' + _GUI_GIT_OPTS + r'[ \t]+(?:help|--help|-h)(?:[ \t]+-{1,2}[\w-]+)*?'
+     r'[ \t]+(?:[^\s;|&-]|-w\b|--web\b)', _GUI_GIT),
+    (_GUI_CMD + r'\bgit(?:\.exe)?' + _GUI_GIT_OPTS + r'[ \t]+[^\s;|&"\'-][^\s;|&"\']*' + _GUI_ARGS
+     + r'[ \t]--help' + _GUI_END, _GUI_GIT),
+    # npm help <term> and npm docs/home/bugs/issues/repo (npm's openUrl); exempt when the command
+    # asks for usage text or turns npm's browser off itself.
+    (_GUI_CMD + r'\bnpm(?:\.cmd|\.exe)?(?![^\n;|&]*[ \t](?:--no-browser|--browser=false|--help|-h|--usage)'
+     r'(?=[\s;|&]|$))[ \t]+' + _PKG_OPTS + r'(?:help(?:[ \t]+-{1,2}[\w-]+(?:=[^\s;|&]*)?)*?[ \t]+[^\s;|&-]'
+     r'|(?:docs|home|bugs|issues|repo)' + _GUI_END + r')', _GUI_NPM),
+    # Dev servers: any `--open` (vite, webpack, astro, `npm run dev -- --open`, ...; nmap's --open
+    # is a port filter), `ng serve -o`, and jupyter, which opens a browser unless told not to.
+    (_CMDPOS + r'(?!(?:\S*[/\\])?nmap\b)' + _GUI_ARGS + r'[ \t]--open(?:=(?!false\b)[^\s;|&]+)?' + _GUI_END,
+     _GUI_DEV),
+    (_GUI_CMD + r'\bng(?:\.cmd)?[ \t]+serve' + _GUI_END + _GUI_ARGS + r'[ \t]-o' + _GUI_END, _GUI_DEV),
+    (_GUI_CMD + r'\bjupyter(?:[ \t]+|-)(?:notebook|lab|nbclassic)' + _GUI_END + r'(?![^\n;|&]*--no-browser)',
+     _GUI_DEV),
+    # Desktop openers and Windows launchers (bare `start` opens a console window, `start <app>` an app).
+    (_GUI_CMD + r'\b(?:xdg-open|gnome-open|kde-open5?|wslview|cygstart|sensible-browser|x-www-browser'
+     r'|gnome-www-browser|explorer(?:\.exe)?)' + _GUI_END, _GUI_DESKTOP),
+    (_GUI_CMD + r'\bgio[ \t]+open' + _GUI_END, _GUI_DESKTOP),
+    (_CMDPOS + r'(?:\w+=\S*[ \t]+)*\bopen(?=' + _GUI_STOP + r'|[ \t]+' + _GUI_OPERAND + r')', _GUI_DESKTOP),
+    (_CMDPOS + r'(?:\w+=\S*[ \t]+)*\bstart(?=' + _GUI_STOP + r'|[ \t]+(?:' + _GUI_OPERAND
+     + r'|[\w.-]+(?:' + _GUI_STOP + r'|[ \t]+' + _GUI_OPERAND + r')))', _GUI_DESKTOP),
+    (_GUI_CMD + r'\bcmd(?:\.exe)?(?:[ \t]+/{1,2}(?![ck]\b)[a-z](?::\w+)?)*[ \t]+/{1,2}[ck][ \t]+["\']?[ \t]*'
+     r'(?:start|explorer(?:\.exe)?|rundll32(?:\.exe)?)(?=[\s"\';|&)`]|$)', _GUI_DESKTOP),
+    (_GUI_CMD + r'\brundll32(?:\.exe)?[ \t]+["\']?(?:url|shell32|ieframe)\.dll["\']?[ \t]*,', _GUI_DESKTOP),
+    # PowerShell: the launch cmdlets as a command or anywhere in a powershell/pwsh invocation, and
+    # the `start` / `ii` aliases as the first word of the command PowerShell runs.
+    (_CMDPOS + r'(?:\w+=\S*[ \t]+)*\b(?:start-process|saps|invoke-item|ii)' + _GUI_END, _GUI_DESKTOP),
+    (r'(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])[^\n]*?(?:\b(?:start-process|saps|invoke-item)\b'
+     r'|\[(?:system\.)?diagnostics\.process\]::start\b)', _GUI_DESKTOP),
+    (r'\b(?:powershell|pwsh)(?:\.exe)?(?>(?:[ \t]+-(?!c\b|command\b)[\w-]+(?:[ \t]+(?![-"\']|start\b|ii\b)'
+     r'[^\s;|&]+)?)*)[ \t]+(?:-(?:c|command)[ \t]+)?["\']?[ \t]*(?:&[ \t]*\{[ \t]*)?(?:start|ii)(?=[ \t])',
+     _GUI_DESKTOP),
+    # Python's webbrowser module or os.startfile in an inline (-c / -m / heredoc) invocation. \A plus
+    # the atomic group keep it one pass over long commands (first interpreter word, last mention).
+    (r'\A(?>[\s\S]*?(?:^|[\s"\'`(;|&/\\])(?:py|python[0-9.]*w?)(?:\.exe)?[ \t])'
+     r'[\s\S]*\b(?:webbrowser\b|startfile[ \t]*\()', _GUI_PYTHON),
+    # gh browse / gh <cmd> --web / -w (`gh run list -w` names a workflow; `--no-browser` only prints).
+    (_GUI_CMD + r'\bgh(?:\.exe)?(?![^\n;|&]*[ \t]--no-browser' + _GUI_END + r')[ \t]+(?:browse' + _GUI_END
+     + r'|' + _GUI_ARGS + r'[ \t]--web' + _GUI_END
+     + r'|(?!(?:run[ \t]+list|workflow)\b)' + _GUI_ARGS + r'[ \t]-w' + _GUI_END + r')', _GUI_GH),
+]
+DANGEROUS_PATTERNS += _GUI_OPENER_PATTERNS
+
 
 DANGEROUS_PATTERNS_COMPILED = [(re.compile(p, _RE_FLAGS), d) for p, d in DANGEROUS_PATTERNS]
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes

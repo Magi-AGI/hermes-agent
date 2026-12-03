@@ -678,8 +678,28 @@ def _make_run_env(env: dict) -> dict:
     the LAUNCH profile's; under a routed home override its ``.env`` residue is dropped first
     (``strip_launch_profile_env``, a no-op for the launch profile) so the backend's own ``env``
     and the served profile's declared passthrough names are what the child sees."""
-    return _scrubbed_env([(dict(strip_launch_profile_env(os.environ.copy()) | env), True)], frozenset(),
-                         lambda p: _prepend_git_bash_dirs(_append_missing_sane_path_entries(p)))
+    run_env = _scrubbed_env([(dict(strip_launch_profile_env(os.environ.copy()) | env), True)], frozenset(),
+                            lambda p: _prepend_git_bash_dirs(_append_missing_sane_path_entries(p)))
+    # NO-UNEXPECTED-GUI: suppress indirect GUI openers on the built env (never os.environ). The guard
+    # writes only its own opener-control keys, and they win; a guard failure must never break the command.
+    try:
+        from tools.gui_opener_guard import guarded_child_env
+        try:
+            # The no-op browser goes into BROWSER/GH_BROWSER only when the verification gate passed for
+            # THIS interpreter's own launcher (tools/gui_noop_browser.py::seam_shim_path); otherwise None
+            # leaves them as inherited. A gate failure must not cost the npm/git suppression below.
+            from tools.gui_noop_browser import seam_shim_path
+            shim_path = seam_shim_path()
+        except Exception as exc:
+            # Presence-only, like the warning below: a fixed message and the exception's class name,
+            # never its text or a traceback -- those can carry paths or env-derived values.
+            logger.warning("GUI no-op browser gate failed (%s); child BROWSER left unguarded",
+                           type(exc).__name__)
+            shim_path = None
+        return guarded_child_env(run_env, shim_path=shim_path)
+    except Exception as exc:
+        logger.warning("GUI opener guard failed (%s); terminal child env left unguarded", type(exc).__name__)
+        return run_env
 
 
 # --- Hermes venv / repo-root detection (module-level, computed once) ---
